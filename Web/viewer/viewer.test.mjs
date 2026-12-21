@@ -3,7 +3,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 
-const viewer = createRequire(import.meta.url)("./viewer.js");
+const viewer = createRequire(import.meta.url)("./public/viewer.js");
 const DEVICE = "123e4567-e89b-12d3-a456-426614174000";
 
 test("parsePairingLink extracts host, device, claim and 32-byte secret", () => {
@@ -51,4 +51,24 @@ test("gesture builders match the Swift Codable enum shape", () => {
   const action = viewer.gestureAction("inst", "frame", viewer.scrollGesture(0, 0, 3));
   assert.equal(action.instance, "inst");
   assert.deepEqual(action.gesture, { scroll: { _0: 0, _1: 0, _2: 3 } });
+});
+
+test("resolveGateway defaults to the same-origin /gw proxy", () => {
+  const pairing = { host: "gateway.example.com", port: 8443 };
+  assert.equal(viewer.resolveGateway("", pairing, "https://viewer.shanchuan.me"),
+    "https://viewer.shanchuan.me/gw/gateway.example.com:8443");
+  assert.equal(viewer.resolveGateway(" https://gw.example.com/ ", pairing, "https://viewer.shanchuan.me"),
+    "https://gw.example.com");
+});
+
+test("worker proxy only forwards POST /v1/ to public gateway hosts", async () => {
+  const { parseGatewayTarget } = await import("./src/worker.js");
+  assert.deepEqual(parseGatewayTarget("/gw/gateway.example.com:443/v1/login"),
+    { host: "gateway.example.com", port: 443, path: "/v1/login" });
+  assert.equal(parseGatewayTarget("/gw/gateway.example.com:443/admin"), null);
+  assert.equal(parseGatewayTarget("/gw/localhost:443/v1/login"), null);
+  assert.equal(parseGatewayTarget("/gw/192.168.1.1:443/v1/login"), null);
+  assert.equal(parseGatewayTarget("/gw/10.0.0.5:443/v1/login"), null);
+  assert.equal(parseGatewayTarget("/gw/gateway.example.com:99999/v1/login"), null);
+  assert.equal(parseGatewayTarget("/gw/gateway.example.com:443/v1/../secret"), null);
 });

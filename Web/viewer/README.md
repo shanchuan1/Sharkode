@@ -23,17 +23,23 @@
 | Preview 通道 | `sharkode-preview-1`，4 字节大端长度前缀 JSON；发送 `{"mediaWindow":target,"compactVideo":false,"quality":"auto","selection":uuid}` 选窗口（`Peer/peer.go` 的 `Send`/`attach`） |
 | 输入通道 | `sharkode-input-1`，`DesktopAction` JSON，回执 `{"ID","Reason"}`（`Peer/input_lane.go`） |
 
-## 部署注意
+## 部署（Cloudflare Workers）
 
-Cloud 网关目前不返回 CORS 头，浏览器跨源调用会被拦截。因此页面需要与网关同源部署（例如由网关或其前置反向代理托管 `Web/viewer/`），或先给网关加仅限本站来源的 CORS。页面里的「网关地址」留空时按配对链接里的 host:port 推导。
+页面与网关代理打包成一个 Worker（`wrangler.toml` + `src/worker.js` + `public/` 静态资源）：
+
+- 静态页面走 Workers Static Assets；
+- Cloud 网关不返回 CORS 头，浏览器跨源调用会被拦截，所以页面「网关地址」留空时默认走同源代理：`POST /gw/<host>:<port>/v1/...` 由 Worker 转发到配对链接里的 `https://<host>:<port>/v1/...`。手动填写网关地址则直连（需网关自己支持 CORS 或同源）。
+- 代理防滥用：只转发 POST、只允许 `/v1/` 路径、只允许公网域名/公网 IPv4（拒绝 localhost、私网 IP、`.local` 等）、剥离 Cookie 与 Host 头。注意它仍会中继到配对链接指定的任意公网网关，请部署在自己的域名下，不要当作公开服务开放给陌生人。
+
+Workers Builds 连接配置：仓库 `shanchuan1/Sharkode`、生产分支 `feat/web-viewer`、根目录 `Web/viewer`、构建命令留空、部署命令 `npx wrangler deploy`。自定义域名（如 `viewer.shanchuan.me`）在控制台 Workers & Pages → sharkode-viewer → Settings → Domains & Routes 绑定。
 
 配对链接包含 32 字节配对密钥（fragment 部分），只在页面内存中使用，不落盘、不进日志；不要把含配对链接的截图或日志外发。
 
 ## 本地验证
 
 ```sh
-node --test Web/viewer/viewer.test.mjs   # 配对解析、密封信封、通道分帧、手势格式
-python3 -m http.server -d Web 8080       # 静态预览页面（连接真实网关需同源或 CORS）
+node --test Web/viewer/viewer.test.mjs   # 配对解析、密封信封、通道分帧、手势格式、代理规则
+cd Web/viewer && npx wrangler dev        # 本地起 Worker：静态页面 + /gw/ 网关代理
 ```
 
 真实 Host 联调：在电脑端 Sharkode 打开「绑定设备」拿到配对链接，页面同源部署后登录并粘贴链接连接；确认画面出现、点击与文字输入生效、断开后 Host 侧会话释放。

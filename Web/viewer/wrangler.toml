@@ -1,0 +1,15 @@
+name = "sharkode-viewer"
+main = "src/worker.js"
+compatibility_date = "2026-12-01"
+
+# Static viewer page; /gw/* is handled by the Worker (gateway proxy),
+# everything else falls through to these assets.
+[assets]
+directory = "./public"
+binding = "ASSETS"
+run_worker_first = ["/gw/*"]
+
+# Bind viewer.shanchuan.me in the Cloudflare dashboard
+# (Workers & Pages -> sharkode-viewer -> Settings -> Domains & Routes),
+# or uncomment after confirming the zone is on the same account:
+# routes = [{ pattern = "viewer.shanchuan.me", custom_domain = true }]
