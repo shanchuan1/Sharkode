@@ -80,6 +80,27 @@ test("loginErrorMessage maps gateway statuses to readable hints", () => {
   assert.match(viewer.loginErrorMessage("login", 401, ""), /没有密码/);
 });
 
+test("trickle helpers match Peer/trickle.go candidateUpdate shape", () => {
+  const sdp = "v=0\r\na=ice-ufrag:AbC123\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n";
+  assert.equal(viewer.iceUfrag(sdp), "AbC123");
+  assert.match(viewer.insertSdpHints(sdp, "a=x-sharkode-trickle:1\r\n"),
+    /\r\na=x-sharkode-trickle:1\r\nm=video/);
+  const srflx = "1 1 udp 1686052607 203.0.113.7 51234 typ srflx raddr 192.168.1.2 rport 51234";
+  const mdns = "2 1 udp 2113937151 abc123.local 51235 typ host";
+  const lan = "3 1 udp 2113937151 192.168.1.2 51236 typ host";
+  const v6 = "4 1 udp 2113937151 2409:8a00::1 51237 typ host";
+  assert.equal(viewer.usableCandidateLine(srflx), srflx);
+  assert.equal(viewer.usableCandidateLine(mdns), "");
+  assert.equal(viewer.usableCandidateLine(lan), "");
+  assert.equal(viewer.usableCandidateLine(v6), v6);
+  const batch = JSON.parse(viewer.buildCandidateBatch("AbC123", [srflx, mdns, srflx], true));
+  assert.deepEqual(batch, { Generation: "AbC123", Lines: [srflx], Complete: true });
+  assert.deepEqual(viewer.parseCandidateBatch(JSON.stringify(batch)),
+    { generation: "AbC123", lines: [srflx], complete: true });
+  assert.equal(viewer.parseCandidateBatch("not json"), null);
+  assert.equal(viewer.candidateSummary([srflx, v6]), "srflx×1 host×1");
+});
+
 test("worker proxy only forwards POST /v1/ to public gateway hosts", async () => {
   const { parseGatewayTarget } = await import("./src/worker.js");
   assert.deepEqual(parseGatewayTarget("/gw/gateway.example.com:443/v1/login"),

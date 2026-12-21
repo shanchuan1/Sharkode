@@ -7,6 +7,12 @@
 //   POST /v1/devices/{device}/call (see Shared/Account.swift CloudPacket).
 // - Signalling: {"peerOffer":{"_0":linkId,"_1":sdp}} -> Snapshot.peerAnswer,
 //   lease renewed with {"peerLease":{"_0":linkId}} (see Android DirectPreview).
+// - Trickle ICE (Peer/trickle.go): the offer must carry the session-level
+//   hint a=x-sharkode-trickle:1 or the host never enables candidate exchange
+//   and its answer is an early snapshot; both sides then swap candidate
+//   snapshots {"Generation","Lines","Complete"} via peerCandidates ->
+//   Snapshot.peerUpdates. There is no TURN; the only relay is the encrypted
+//   Cloud preview WebSocket (Cloud/preview.go), not implemented here.
 // - Media: host sends H.264 over SRTP when the offer carries an m=video
 //   recvonly section (Peer/video.go enableSender); the browser renders it
 //   with a plain <video> element.
@@ -164,10 +170,85 @@ const clickGesture = (x, y) => ({ click: { _0: x, _1: y } });
 const scrollGesture = (x, y, delta) => ({ scroll: { _0: x, _1: y, _2: delta } });
 const typeGesture = (text) => ({ type: { _0: text, _1: true } });
 
+// ---------- trickle ICE helpers (Peer/trickle.go) ----------
+
+const TRICKLE_HINT = "a=x-sharkode-trickle:1\r\n";
+
+// Insert session-level hints before the first m= line, like Peer.finishLocal.
+function insertSdpHints(sdp, hints) {
+  return sdp.replace("\r\nm=", `\r\n${hints}m=`);
+}
+
+function iceUfrag(sdp) {
+  const match = /(?:^|\r\n)a=ice-ufrag:([^\r\n]+)/.exec(sdp || "");
+  return match ? match[1].trim() : "";
+}
+
+// Candidate line without the "candidate:" prefix, or "" if the host would
+// drop/reject it: ApplyBatch only accepts component-1 UDP (or passive TCP
+// host) candidates with a global-unicast address, so mDNS (.local) and
+// private host candidates from the browser are filtered out here.
+function usableCandidateLine(line) {
+  const fields = String(line || "").trim().split(/\s+/);
+  if (fields.length < 8 || fields[1] !== "1") return "";
+  const protocol = fields[2].toLowerCase();
+  const address = fields[4];
+  const type = fields[7];
+  if (protocol !== "udp" && !(protocol === "tcp" && type === "host" && /tcptype passive/.test(line))) return "";
+  if (/\.local$/i.test(address)) return "";
+  if (address.includes(":")) {
+    // IPv6: keep global unicast (2000::/3), drop loopback/link-local/ULA.
+    const head = parseInt(address.split(":")[0] || "0", 16);
+    if (!(head >= 0x2000 && head < 0x4000)) return "";
+  } else {
+    const parts = address.split(".").map(Number);
+    if (parts.length !== 4 || parts.some((n) => !(n >= 0 && n <= 255))) return "";
+    const [a, b] = parts;
+    const privateOrReserved = a === 0 || a === 10 || a === 127 || a >= 224
+      || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168)
+      || (a === 169 && b === 254) || (a === 100 && b >= 64 && b <= 127);
+    if (privateOrReserved) return "";
+  }
+  return fields.join(" ");
+}
+
+function candidateType(line) {
+  const fields = String(line || "").trim().split(/\s+/);
+  return fields.length >= 8 ? fields[7] : "?";
+}
+
+function candidateSummary(lines) {
+  const counts = {};
+  for (const line of lines) counts[candidateType(line)] = (counts[candidateType(line)] || 0) + 1;
+  return Object.entries(counts).map(([type, n]) => `${type}×${n}`).join(" ") || "无";
+}
+
+// Snapshot batch in the host's candidateUpdate JSON shape.
+function buildCandidateBatch(generation, lines, complete) {
+  const seen = new Set();
+  const usable = [];
+  for (const line of lines) {
+    const clean = usableCandidateLine(line);
+    if (clean && !seen.has(clean)) { seen.add(clean); usable.push(clean); }
+  }
+  return JSON.stringify({ Generation: generation, Lines: usable.slice(0, 48), Complete: !!complete });
+}
+
+function parseCandidateBatch(raw) {
+  try {
+    const batch = JSON.parse(raw || "");
+    if (!batch || !Array.isArray(batch.Lines)) return null;
+    return { generation: batch.Generation || "", lines: batch.Lines.filter((l) => typeof l === "string"),
+      complete: !!batch.Complete };
+  } catch { return null; }
+}
+
 if (typeof module !== "undefined" && module.exports) {
   module.exports = { parsePairingLink, resolveGateway, normalizeEmailInput, emailCodePayload,
     emailFinishPayload, loginErrorMessage, sealPacket, openPacket, encodeFramed, FrameReassembler,
-    gestureAction, clickGesture, scrollGesture, typeGesture, importSecret };
+    gestureAction, clickGesture, scrollGesture, typeGesture, importSecret,
+    insertSdpHints, iceUfrag, usableCandidateLine, candidateType, candidateSummary,
+    buildCandidateBatch, parseCandidateBatch };
 }
 
 // ---------- browser viewer ----------
@@ -198,6 +279,10 @@ if (typeof document !== "undefined") {
       this.frame = "";
       this.target = "desktop";
       this.leaseTimer = null;
+      this.leaseDead = false;
+      this.trickle = false;
+      this.localCandidates = [];
+      this.remoteSeen = new Set();
       this.closed = false;
     }
 
@@ -233,10 +318,23 @@ if (typeof document !== "undefined") {
       setStatus("正在读取电脑状态…");
       const state = await this.call({ windows: {} });
       this.applyState(state);
-      log(`已连接电脑 ${state.computer || ""}，窗口 ${this.windows.length} 个`);
+      this.trickle = !!state.trickleV1;
+      log(`已连接电脑 ${state.computer || ""}，窗口 ${this.windows.length} 个，trickle=${this.trickle}`);
 
       const stunHost = this.pairing.host;
-      this.pc = new RTCPeerConnection({ iceServers: [{ urls: `stun:${stunHost}:443` }] });
+      this.pc = new RTCPeerConnection({ iceServers: [
+        { urls: `stun:${stunHost}:443` },
+        { urls: "stun:stun.cloudflare.com:3478" },
+      ] });
+      this.pc.onicecandidate = (event) => {
+        if (!event.candidate) { log(`本地候选收集完成：${candidateSummary(this.localCandidates)}`); return; }
+        const line = event.candidate.candidate.replace(/^candidate:/, "");
+        this.localCandidates.push(line);
+        log(`本地候选 ${candidateType(line)} ${line.split(/\s+/)[4] || ""}`);
+      };
+      this.pc.oniceconnectionstatechange = () => log(`ICE: ${this.pc.iceConnectionState}`);
+      this.pc.onicecandidateerror = (event) =>
+        log(`STUN 候选错误 ${event.url || ""} ${event.errorCode || ""} ${event.errorText || ""}`.trim());
       const video = this.pc.addTransceiver("video", { direction: "recvonly" });
       const codecs = RTCRtpReceiver.getCapabilities?.("video")?.codecs || [];
       const h264 = codecs.filter((c) => /h264/i.test(c.mimeType) && /packetization-mode=1/.test(c.sdpFmtpLine || ""));
@@ -247,7 +345,15 @@ if (typeof document !== "undefined") {
         $("stage-hint").hidden = true;
         setStatus("画面已连接");
       };
-      this.pc.onconnectionstatechange = () => log(`PeerConnection: ${this.pc.connectionState}`);
+      this.pc.onconnectionstatechange = () => {
+        log(`PeerConnection: ${this.pc.connectionState}`);
+        if (this.pc.connectionState === "connected" || this.pc.connectionState === "failed") {
+          this.logSelectedPair();
+        }
+        if (this.pc.connectionState === "failed") {
+          setStatus("直连失败：ICE 未能打通（无 TURN 中继），请看连接日志里的候选类型");
+        }
+      };
       this.preview = this.pc.createDataChannel(PREVIEW_LABEL);
       this.input = this.pc.createDataChannel(INPUT_LABEL);
       this.wirePreview();
@@ -255,14 +361,28 @@ if (typeof document !== "undefined") {
 
       const offer = await this.pc.createOffer();
       await this.pc.setLocalDescription(offer);
-      await this.waitIceGathering();
+      // With trickle the offer goes out immediately (host gathers in
+      // parallel and both sides swap candidate snapshots); without it we
+      // must wait for gathering so the SDP itself carries the candidates.
+      if (!this.trickle) await this.waitIceGathering();
+      const offerSdp = this.trickle
+        ? insertSdpHints(this.pc.localDescription.sdp, TRICKLE_HINT)
+        : this.pc.localDescription.sdp;
       setStatus("正在与电脑交换信令…");
-      const answerState = await this.call({ peerOffer: { _0: this.linkId, _1: this.pc.localDescription.sdp } });
+      const answerState = await this.call({ peerOffer: { _0: this.linkId, _1: offerSdp } });
       this.applyState(answerState);
       if (!answerState.peerAnswer) throw new Error("电脑未返回 WebRTC answer，可能不支持直连");
+      const answerLines = (answerState.peerAnswer.match(/^a=candidate:.+$/gm) || [])
+        .map((line) => line.slice("a=candidate:".length));
+      log(`电脑 answer 候选：${candidateSummary(answerLines)}`);
+      answerLines.forEach((line) => this.remoteSeen.add(line));
       await this.pc.setRemoteDescription({ type: "answer", sdp: answerState.peerAnswer });
       log(`信令完成（hostPlatform=${answerState.hostPlatform || "?"} mediaPush=${!!answerState.mediaPush}）`);
+      // Lease from the moment the offer is out: the host keeps the pending
+      // session for 15s and only extends it on peerLease, so renewing late
+      // (or never, while ICE is still checking) gets the session closed.
       this.leaseTimer = setInterval(() => this.renewLease(), 5000);
+      if (this.trickle) this.exchangeCandidates();
       $("connect-panel").hidden = true;
       $("stage-panel").hidden = false;
       if (!this.gotTrack) setStatus("已连接，等待画面…");
@@ -278,10 +398,64 @@ if (typeof document !== "undefined") {
       });
     }
 
+    // Trickle exchange, mirroring Android DirectPreview: send bounded
+    // candidate snapshots on a fixed schedule, apply the host's snapshot
+    // from each reply, stop once both sides report Complete.
+    async exchangeCandidates() {
+      const generation = iceUfrag(this.pc.localDescription?.sdp);
+      const mid = this.pc.getTransceivers()[0]?.mid ?? "0";
+      const started = Date.now();
+      for (const at of [0, 80, 230, 480, 850, 1250, 1700, 2250, 2900, 3550, 4200]) {
+        const wait = started + at - Date.now();
+        if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
+        if (this.closed || this.pc.connectionState === "failed") return;
+        const complete = this.pc.iceGatheringState === "complete";
+        const sent = buildCandidateBatch(generation, this.localCandidates, complete);
+        try {
+          const state = await this.call({ peerCandidates: { _0: this.linkId, _1: sent } });
+          const batch = parseCandidateBatch(state.peerUpdates);
+          if (!batch) continue;
+          const fresh = batch.lines.filter((line) => !this.remoteSeen.has(line));
+          if (fresh.length) log(`电脑新候选：${candidateSummary(fresh)}`);
+          for (const line of fresh) {
+            this.remoteSeen.add(line);
+            try { await this.pc.addIceCandidate({ candidate: `candidate:${line}`, sdpMid: mid, sdpMLineIndex: 0 }); }
+            catch (error) { log(`添加电脑候选失败（${candidateType(line)}）：${error.message}`); }
+          }
+          if (complete && batch.complete) { log("候选交换完成"); return; }
+        } catch (error) {
+          log(`候选交换失败：${error.message}`);
+          return;
+        }
+      }
+      log(`候选交换结束（本地 ${candidateSummary(this.localCandidates)}，电脑 ${candidateSummary([...this.remoteSeen])}）`);
+    }
+
+    async logSelectedPair() {
+      try {
+        const stats = await this.pc.getStats();
+        let pair = null;
+        stats.forEach((report) => {
+          if (report.type === "candidate-pair" && (report.selected || report.nominated)
+            && report.state === "succeeded") pair = report;
+        });
+        if (!pair) { log("选中候选对：无（ICE 未打通）"); return; }
+        const local = stats.get(pair.localCandidateId);
+        const remote = stats.get(pair.remoteCandidateId);
+        log(`选中候选对：本地 ${local?.candidateType || "?"} ${local?.address || ""} ↔ 电脑 ${remote?.candidateType || "?"} ${remote?.address || ""}`);
+      } catch { /* stats are diagnostic only */ }
+    }
+
     async renewLease() {
-      if (this.closed) return;
+      if (this.closed || this.leaseDead) return;
       try { await this.call({ peerLease: { _0: this.linkId } }); }
-      catch (error) { log(`直连续期失败：${error.message}`); }
+      catch (error) {
+        // "直连已结束" means the host already closed the session (its
+        // 11.5s Ready window expired); retrying only spams the log.
+        this.leaseDead = true;
+        clearInterval(this.leaseTimer);
+        log(`直连续期失败：${error.message}（电脑已结束本次直连，不再续期）`);
+      }
     }
 
     applyState(state) {

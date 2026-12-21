@@ -10,8 +10,9 @@
 - 窗口列表与切换、WebRTC 接收 H.264 视频流并用 `<video>` 渲染
 - 点击、滚轮（`sharkode-input-1` DataChannel）、文字输入（密封的 cloud control 调用，与原生端回退路径一致）
 - 直连租约续期（`peerLease`，每 5 秒）
+- Trickle ICE：offer 带 `a=x-sharkode-trickle:1`，与电脑端按原生端节奏交换候选快照（`peerCandidates` → `peerUpdates`）；连接日志打印本地/电脑候选类型与选中候选对。无 TURN，中继画面（Cloud preview WebSocket）未实现，直连打不通时无兜底
 
-明确不做：语音、文件传输、灵动岛 / 锁屏通知、后台保活、画质自适应与 trickle ICE（MVP 等 ICE 收集完成后再发 offer）。
+明确不做：语音、文件传输、灵动岛 / 锁屏通知、后台保活、画质自适应与中继画面兜底。
 
 ## 协议复用（Host 与 Cloud 均未改动）
 
