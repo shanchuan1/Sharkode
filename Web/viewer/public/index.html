@@ -12,7 +12,17 @@
   <h1>网页版接管</h1>
   <p class="hint">免安装临时查看并操作已配对电脑上的 Codex / Cursor 窗口。画面经 WebRTC 直连传输，信令复用现有 Cloud 账号与配对。</p>
   <label>网关地址（留空走本站代理）<input id="gateway" type="url" placeholder="留空即可，按配对链接自动代理" autocomplete="url"></label>
-  <label>配对链接<textarea id="pairing" rows="3" placeholder="粘贴电脑端的 sharkode:// 配对链接"></textarea></label>
+  <label>配对链接
+    <span class="code-row">
+      <textarea id="pairing" rows="3" placeholder="粘贴电脑端的 sharkode:// 配对链接，或点扫码"></textarea>
+      <button id="scan" type="button">扫码</button>
+    </span>
+  </label>
+  <div id="scan-overlay" hidden>
+    <video id="scan-video" autoplay playsinline muted></video>
+    <p id="scan-hint">对准电脑端的绑定码二维码</p>
+    <button id="scan-cancel" type="button">取消</button>
+  </div>
   <div class="login-tabs" role="tablist" aria-label="登录方式">
     <button id="tab-email" type="button" role="tab" aria-selected="true">邮箱验证码登录</button>
     <button id="tab-password" type="button" role="tab" aria-selected="false">账号密码登录</button>

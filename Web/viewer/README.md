@@ -1,12 +1,12 @@
 # Sharkode Web Viewer（H5 网页版，MVP）
 
-免安装的网页版 Viewer：打开页面、登录、粘贴电脑端配对链接，即可查看并操作已配对电脑上的 Codex / Cursor 窗口。定位是原生 iOS / Android Viewer 的补充（临时设备、借用电脑、没装 App 的平板），不是替代。
+免安装的网页版 Viewer：打开页面、登录、扫码或粘贴电脑端配对链接，即可查看并操作已配对电脑上的 Codex / Cursor 窗口。定位是原生 iOS / Android Viewer 的补充（临时设备、借用电脑、没装 App 的平板），不是替代。
 
 ## 范围
 
 第一版只做：
 
-- 登录 + 配对链接认领：默认邮箱验证码登录（Cloud `POST /v1/email/code` 发 6 位码 → `POST /v1/email/finish` 换 token，`purpose=login`；桌面端用邮箱验证码/Apple 创建的 OTP 账号没有密码，只能走这个），也可切换账号密码登录（`POST /v1/login`）；配对认领复用 `POST /v1/enroll/claim`。发验证码需要先粘贴配对链接（网关地址从链接推导）
+- 登录 + 配对链接认领：默认邮箱验证码登录（Cloud `POST /v1/email/code` 发 6 位码 → `POST /v1/email/finish` 换 token，`purpose=login`；桌面端用邮箱验证码/Apple 创建的 OTP 账号没有密码，只能走这个），也可切换账号密码登录（`POST /v1/login`）；配对认领复用 `POST /v1/enroll/claim`。发验证码需要先粘贴配对链接（网关地址从链接推导）；配对链接可点「扫码」用相机扫电脑端绑定码二维码填入（原生 BarcodeDetector 优先，不支持时用随站部署的 jsQR 解码，`public/vendor/`，Apache-2.0；扫码需 HTTPS 与相机权限，拒绝或不支持时可手动粘贴）
 - 窗口列表与切换、WebRTC 接收 H.264 视频流并用 `<video>` 渲染
 - 点击、滚轮（`sharkode-input-1` DataChannel）、文字输入（密封的 cloud control 调用，与原生端回退路径一致）
 - 直连租约续期（`peerLease`，每 5 秒）

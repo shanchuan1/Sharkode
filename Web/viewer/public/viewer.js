@@ -62,6 +62,17 @@ function parsePairingLink(link) {
   };
 }
 
+function classifyScannedText(text) {
+  const link = String(text || "").trim();
+  if (!link) return { ok: false, reason: "empty" };
+  try {
+    parsePairingLink(link);
+    return { ok: true, link };
+  } catch {
+    return { ok: false, reason: /^(sharkode|pulselink):/i.test(link) ? "incomplete" : "not-pairing" };
+  }
+}
+
 function resolveGateway(value, pairing, origin) {
   const explicit = String(value || "").trim().replace(/\/$/, "");
   if (explicit) return explicit;
@@ -515,7 +526,7 @@ function buildAvcC(sets) {
 }
 
 if (typeof module !== "undefined" && module.exports) {
-  module.exports = { parsePairingLink, resolveGateway, normalizeEmailInput, emailCodePayload,
+  module.exports = { parsePairingLink, classifyScannedText, resolveGateway, normalizeEmailInput, emailCodePayload,
     emailFinishPayload, loginErrorMessage, sealPacket, openPacket, encodeFramed, FrameReassembler,
     gestureAction, clickGesture, scrollGesture, typeGesture, importSecret,
     insertSdpHints, iceUfrag, usableCandidateLine, candidateType, candidateSummary,
@@ -1019,6 +1030,106 @@ if (typeof document !== "undefined") {
   };
   $("tab-email").addEventListener("click", () => setLoginMode("email"));
   $("tab-password").addEventListener("click", () => setLoginMode("password"));
+
+  // QR scan for the pairing link: native BarcodeDetector first (Safari 17+),
+  // bundled jsQR (vendor/jsQR.js, Apache-2.0) as fallback, lazy-loaded.
+  let scanStream = null, scanTimer = null;
+  const stopScan = () => {
+    clearInterval(scanTimer); scanTimer = null;
+    scanStream?.getTracks().forEach((track) => track.stop());
+    scanStream = null;
+    $("scan-overlay").hidden = true;
+    $("scan-video").srcObject = null;
+  };
+  const onScanned = (text) => {
+    const result = classifyScannedText(text);
+    if (!result.ok) {
+      $("scan-hint").textContent = result.reason === "incomplete"
+        ? "这个绑定码不完整，请在电脑端刷新绑定码再扫"
+        : "这不是 Sharkode 绑定码，请对准电脑端的二维码继续扫";
+      return false;
+    }
+    stopScan();
+    $("pairing").value = result.link;
+    log("已扫码填入配对链接");
+    const ready = loginMode === "email"
+      ? normalizeEmailInput($("email").value) && /^\d{6}$/.test($("email-code").value.trim())
+      : $("username").value.trim() && $("password").value;
+    if (ready) {
+      setStatus("已扫码，正在连接…");
+      $("connect").click();
+    } else {
+      setStatus("已扫码填入配对链接，填好登录信息后点连接（绑定码 4 分半内有效）");
+      (loginMode === "email" ? $("email") : $("username")).focus();
+    }
+    return true;
+  };
+  const loadJsQr = () => new Promise((resolve, reject) => {
+    if (window.jsQR) return resolve(window.jsQR);
+    const script = document.createElement("script");
+    script.src = "vendor/jsQR.js";
+    script.onload = () => window.jsQR ? resolve(window.jsQR) : reject(new Error("jsQR 加载失败"));
+    script.onerror = () => reject(new Error("jsQR 加载失败"));
+    document.head.append(script);
+  });
+  $("scan").addEventListener("click", async () => {
+    if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
+      setStatus("扫码需要 HTTPS 和相机支持，当前浏览器不可用，请手动粘贴配对链接");
+      return;
+    }
+    try {
+      scanStream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: "environment" }, audio: false,
+      });
+    } catch (error) {
+      setStatus(error.name === "NotAllowedError"
+        ? "相机权限被拒绝，请在浏览器设置里允许相机，或手动粘贴配对链接"
+        : "打不开相机（可能没有摄像头或被占用），请手动粘贴配对链接");
+      return;
+    }
+    const video = $("scan-video");
+    video.srcObject = scanStream;
+    $("scan-hint").textContent = "对准电脑端的绑定码二维码";
+    $("scan-overlay").hidden = false;
+    try { await video.play(); } catch { /* muted preview; frames still arrive */ }
+    let detector = null, jsQR = null;
+    if ("BarcodeDetector" in window) {
+      try { detector = new BarcodeDetector({ formats: ["qr_code"] }); } catch { detector = null; }
+    }
+    if (!detector) {
+      try { jsQR = await loadJsQr(); } catch {
+        stopScan();
+        setStatus("当前浏览器不支持扫码解码，请手动粘贴配对链接");
+        return;
+      }
+    }
+    const canvas = document.createElement("canvas");
+    const ctx = canvas.getContext("2d", { willReadFrequently: true });
+    let busy = false;
+    scanTimer = setInterval(async () => {
+      if (busy || video.readyState < 2) return;
+      busy = true;
+      try {
+        if (detector) {
+          const codes = await detector.detect(video);
+          for (const code of codes) if (onScanned(code.rawValue)) return;
+        } else {
+          const scale = Math.min(1, 720 / (video.videoWidth || 720));
+          canvas.width = Math.round(video.videoWidth * scale);
+          canvas.height = Math.round(video.videoHeight * scale);
+          ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+          const image = ctx.getImageData(0, 0, canvas.width, canvas.height);
+          const code = jsQR(image.data, image.width, image.height);
+          if (code) onScanned(code.data);
+        }
+      } catch { /* transient decode errors; keep scanning */ }
+      busy = false;
+    }, 200);
+  });
+  $("scan-cancel").addEventListener("click", () => {
+    stopScan();
+    setStatus("已取消扫码");
+  });
 
   const gatewayForPairing = () => {
     const pairing = parsePairingLink($("pairing").value);

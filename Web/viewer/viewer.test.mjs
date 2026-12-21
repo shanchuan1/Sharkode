@@ -170,3 +170,14 @@ test("worker only bridges viewer-role preview sockets", async () => {
   assert.equal(PREVIEW_PATH.test(`/v1/preview/${device}/${session}/viewer/extra`), false);
   assert.equal(PREVIEW_PATH.test("/v1/preview/../viewer"), false);
 });
+
+test("classifyScannedText accepts pairing links and rejects other QR content", () => {
+  const secret = Buffer.alloc(32, 7).toString("base64");
+  const link = `sharkode://gateway.example.com:443?device=${DEVICE}&claim=abc#${encodeURIComponent(secret)}`;
+  assert.deepEqual(viewer.classifyScannedText(`  ${link}  `), { ok: true, link });
+  assert.deepEqual(viewer.classifyScannedText("https://example.com"),
+    { ok: false, reason: "not-pairing" });
+  assert.deepEqual(viewer.classifyScannedText("sharkode://gateway.example.com:443"),
+    { ok: false, reason: "incomplete" });
+  assert.deepEqual(viewer.classifyScannedText(""), { ok: false, reason: "empty" });
+});
