@@ -1064,14 +1064,22 @@ if (typeof document !== "undefined") {
     }
     return true;
   };
-  const loadJsQr = () => new Promise((resolve, reject) => {
-    if (window.jsQR) return resolve(window.jsQR);
+  const loadJsQr = async () => {
+    if (window.jsQR) return window.jsQR;
+    // Bundled jsQR is minified + gzip + base64 (vendor/jsQR.gz.b64) to stay
+    // small; inflate it here instead of loading a 250KB script up front.
+    const text = await (await fetch("vendor/jsQR.gz.b64")).text();
+    const bytes = Uint8Array.from(atob(text.replace(/^\/\/.*$/gm, "").trim()),
+      (c) => c.charCodeAt(0));
+    const stream = new Blob([bytes]).stream()
+      .pipeThrough(new DecompressionStream("gzip"));
+    const source = await new Response(stream).text();
     const script = document.createElement("script");
-    script.src = "vendor/jsQR.js";
-    script.onload = () => window.jsQR ? resolve(window.jsQR) : reject(new Error("jsQR 加载失败"));
-    script.onerror = () => reject(new Error("jsQR 加载失败"));
+    script.textContent = source;
     document.head.append(script);
-  });
+    if (!window.jsQR) throw new Error("jsQR 加载失败");
+    return window.jsQR;
+  };
   $("scan").addEventListener("click", async () => {
     if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
       setStatus("扫码需要 HTTPS 和相机支持，当前浏览器不可用，请手动粘贴配对链接");
