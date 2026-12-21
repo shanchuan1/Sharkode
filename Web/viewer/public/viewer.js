@@ -11,7 +11,10 @@
 //   hint a=x-sharkode-trickle:1 or the host never enables candidate exchange
 //   and its answer is an early snapshot; both sides then swap candidate
 //   snapshots {"Generation","Lines","Complete"} via peerCandidates ->
-//   Snapshot.peerUpdates. There is no TURN.
+//   Snapshot.peerUpdates. The host configures no TURN of its own, but its
+//   ApplyBatch accepts any candidate whose address is global unicast —
+//   including typ relay candidates pointing at a viewer-side TURN server —
+//   so the viewer can bring its own TURN for cross-network use (below).
 // - Relay fallback (Cloud/preview.go, Shared/LivePreview.swift,
 //   Windows/video_relay.go): when ICE fails (symmetric NAT / blocked UDP),
 //   the viewer opens wss /v1/preview/{device}/{session}/viewer, then sends
@@ -79,6 +82,79 @@ function resolveGateway(value, pairing, origin) {
   // Default: same-origin proxy in the Worker (src/worker.js), because the
   // Cloud gateway sends no CORS headers and direct cross-origin calls fail.
   return `${origin}/gw/${pairing.host}:${pairing.port}`;
+}
+
+// ---------- TURN (viewer-side relay for cross-network use) ----------
+//
+// Cross-network (phone on carrier NAT <-> home PC) direct ICE usually
+// fails, and the Cloud preview relay is paid (402 for free accounts).
+// WebRTC only needs ONE side to offer a relay candidate: the host sends
+// media to the viewer's TURN allocation address, and ApplyBatch
+// (Peer/trickle.go) accepts typ relay lines — it only checks the address
+// is global unicast (the TURN server's public IP) and component 1; there
+// is no candidate-type filter. Host/Cloud stay unchanged.
+//
+// Fill TURN_CONFIG after deploying coturn (see turn/README.md), or pass
+// ?turn=host:3478&turnUser=...&turnPass=... in the page URL, or type it
+// into the page's TURN fields. WARNING: anything in TURN_CONFIG or the
+// URL is visible to anyone who can open the page — treat the credential
+// as public, rate-limit the TURN server, and prefer short-lived
+// credentials from a TURN REST endpoint (credentialUrl below returns
+// {username, credential} JSON, optionally {urls, ttl}) over a static
+// long-term password.
+const TURN_CONFIG = {
+  urls: [], // e.g. ["turn:203.0.113.7:3478"]
+  username: "",
+  credential: "",
+  credentialUrl: "", // optional TURN REST endpoint for temporary credentials
+};
+
+// Normalize user input ("host:3478", "turn:host:3478", "turns:host:5349",
+// comma/space separated) into TURN urls. A bare entry without ?transport=
+// expands to UDP + TCP variants: UDP is the media path, TCP is the
+// fallback when the carrier blocks UDP to the TURN server.
+function normalizeTurnUrls(value) {
+  const entries = (Array.isArray(value) ? value : String(value || "").split(/[\s,]+/))
+    .map((entry) => String(entry).trim()).filter(Boolean);
+  const urls = [];
+  for (const entry of entries) {
+    const withScheme = /^turns?:/i.test(entry) ? entry : `turn:${entry}`;
+    if (/[?&]transport=/i.test(withScheme) || /^turns:/i.test(withScheme)) {
+      urls.push(withScheme);
+    } else {
+      urls.push(`${withScheme}?transport=udp`, `${withScheme}?transport=tcp`);
+    }
+  }
+  return [...new Set(urls)];
+}
+
+// Merge TURN sources by precedence: page fields / URL params (explicit)
+// over TURN_CONFIG. Returns null when no TURN is configured.
+function resolveTurnConfig(explicit, fallback = TURN_CONFIG) {
+  const pick = (key) => {
+    const value = explicit?.[key];
+    return value != null && String(value).trim() !== "" ? value : fallback?.[key];
+  };
+  let urls = normalizeTurnUrls(explicit?.urls ?? explicit?.url);
+  if (!urls.length) urls = normalizeTurnUrls(fallback?.urls ?? fallback?.url);
+  if (!urls.length) return null;
+  return {
+    urls,
+    username: String(pick("username") || "").trim(),
+    credential: String(pick("credential") || ""),
+    credentialUrl: String(pick("credentialUrl") || "").trim(),
+  };
+}
+
+function buildIceServers(stunHost, turn) {
+  const servers = [
+    { urls: `stun:${stunHost}:443` },
+    { urls: "stun:stun.cloudflare.com:3478" },
+  ];
+  if (turn?.urls?.length) {
+    servers.push({ urls: turn.urls, username: turn.username, credential: turn.credential });
+  }
+  return servers;
 }
 
 // Email-code login (Cloud/email_accounts.go): purpose=login both signs in
@@ -555,7 +631,8 @@ function buildAvcC(sets) {
 }
 
 if (typeof module !== "undefined" && module.exports) {
-  module.exports = { parsePairingLink, classifyScannedText, resolveGateway, normalizeEmailInput, emailCodePayload,
+  module.exports = { parsePairingLink, classifyScannedText, resolveGateway, normalizeTurnUrls,
+    resolveTurnConfig, buildIceServers, normalizeEmailInput, emailCodePayload,
     emailFinishPayload, loginErrorMessage, sealPacket, openPacket, encodeFramed, FrameReassembler,
     gestureAction, clickGesture, scrollGesture, typeGesture, importSecret,
     insertSdpHints, iceUfrag, usableCandidateLine, candidateType, candidateSummary,
@@ -580,10 +657,11 @@ if (typeof document !== "undefined") {
   let session = null;
 
   class Viewer {
-    constructor(gateway, token, pairing) {
+    constructor(gateway, token, pairing, turn = null) {
       this.gateway = gateway.replace(/\/$/, "");
       this.token = token;
       this.pairing = pairing;
+      this.turn = turn;
       this.key = null;
       this.pc = null;
       this.preview = null;
@@ -642,13 +720,20 @@ if (typeof document !== "undefined") {
       this.trickle = !!state.trickleV1;
       log(`已连接电脑 ${state.computer || ""}，窗口 ${this.windows.length} 个，trickle=${this.trickle}`);
 
-      const stunHost = this.pairing.host;
-      this.pc = new RTCPeerConnection({ iceServers: [
-        { urls: `stun:${stunHost}:443` },
-        { urls: "stun:stun.cloudflare.com:3478" },
-      ] });
+      if (this.turn) {
+        // Host only, never the credential.
+        log(`TURN 中继已配置：${this.turn.urls.join("，")}`);
+      }
+      this.pc = new RTCPeerConnection({ iceServers: buildIceServers(this.pairing.host, this.turn) });
       this.pc.onicecandidate = (event) => {
-        if (!event.candidate) { log(`本地候选收集完成：${candidateSummary(this.localCandidates)}`); return; }
+        if (!event.candidate) {
+          const relayCount = this.localCandidates.filter((line) => candidateType(line) === "relay").length;
+          log(`本地候选收集完成：${candidateSummary(this.localCandidates)}`);
+          if (this.turn) log(relayCount
+            ? `TURN relay 候选已收集：${relayCount} 个`
+            : "TURN 已配置但未收集到 relay 候选（查 TURN 地址/凭据/UDP 3478 是否放行）");
+          return;
+        }
         const line = event.candidate.candidate.replace(/^candidate:/, "");
         this.localCandidates.push(line);
         log(`本地候选 ${candidateType(line)} ${line.split(/\s+/)[4] || ""}`);
@@ -775,7 +860,8 @@ if (typeof document !== "undefined") {
         if (!pair) { log("选中候选对：无（ICE 未打通）"); return; }
         const local = stats.get(pair.localCandidateId);
         const remote = stats.get(pair.remoteCandidateId);
-        log(`选中候选对：本地 ${local?.candidateType || "?"} ${local?.address || ""} ↔ 电脑 ${remote?.candidateType || "?"} ${remote?.address || ""}`);
+        const viaRelay = local?.candidateType === "relay" || remote?.candidateType === "relay";
+        log(`选中候选对：本地 ${local?.candidateType || "?"} ${local?.address || ""} ↔ 电脑 ${remote?.candidateType || "?"} ${remote?.address || ""}${viaRelay ? "（经 TURN 中继）" : ""}`);
       } catch { /* stats are diagnostic only */ }
     }
 
@@ -1234,6 +1320,17 @@ if (typeof document !== "undefined") {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
   });
 
+  // Prefill TURN fields from URL params, then remembered address/username,
+  // then TURN_CONFIG. The credential is never persisted.
+  (() => {
+    const params = new URLSearchParams(location.search);
+    let saved = {};
+    try { saved = JSON.parse(localStorage.getItem("sharkode-turn") || "{}"); } catch { /* ignore */ }
+    $("turn-url").value = params.get("turn") || saved.url || (TURN_CONFIG.urls || []).join(", ");
+    $("turn-username").value = params.get("turnUser") || saved.username || TURN_CONFIG.username || "";
+    if (params.get("turnPass")) $("turn-credential").value = params.get("turnPass");
+  })();
+
   let codeCooldown = null;
   $("send-code").addEventListener("click", async () => {
     const button = $("send-code");
@@ -1285,8 +1382,34 @@ if (typeof document !== "undefined") {
       }
       if (!token) throw new Error("登录响应缺少 token");
       log("登录成功");
+      // TURN: page fields / URL params override TURN_CONFIG. A credentialUrl
+      // (TURN REST) mints short-lived username/credential so no static
+      // password has to live in the page.
+      const params = new URLSearchParams(location.search);
+      let turn = resolveTurnConfig({
+        url: $("turn-url").value.trim() || params.get("turn") || "",
+        username: $("turn-username").value.trim() || params.get("turnUser") || "",
+        credential: $("turn-credential").value || params.get("turnPass") || "",
+        credentialUrl: params.get("turnCredUrl") || "",
+      });
+      if (turn?.credentialUrl) {
+        const response = await fetch(turn.credentialUrl);
+        if (!response.ok) throw new Error(`获取 TURN 临时凭据失败（${response.status}）`);
+        const minted = await response.json();
+        turn = resolveTurnConfig({
+          urls: minted.urls || turn.urls,
+          username: minted.username || "",
+          credential: minted.credential || "",
+        }, null);
+        if (!turn?.username) throw new Error("TURN 临时凭据响应缺少 username/credential");
+      }
+      try {
+        // Remember address + username only; never persist the credential.
+        localStorage.setItem("sharkode-turn", JSON.stringify(
+          { url: $("turn-url").value.trim(), username: $("turn-username").value.trim() }));
+      } catch { /* private mode */ }
       session?.close();
-      session = new Viewer(gateway, token, pairing);
+      session = new Viewer(gateway, token, pairing, turn);
       await session.connect();
     } catch (error) {
       setStatus(`连接失败：${error.message}`);
