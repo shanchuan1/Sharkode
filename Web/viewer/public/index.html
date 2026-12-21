@@ -41,6 +41,13 @@
     <label>账号<input id="username" type="text" autocomplete="username"></label>
     <label>密码<input id="password" type="password" autocomplete="current-password"></label>
   </div>
+  <details id="turn-panel">
+    <summary>TURN 中继（跨网络连接时填）</summary>
+    <p class="hint">手机与电脑不在同一局域网时直连常被运营商 NAT 挡住，填自建 TURN 服务器地址走中继（部署见仓库 Web/viewer/turn/）。留空则只直连。凭据会暴露给能打开此页面的人，请给 TURN 限流并定期换密码。</p>
+    <label>TURN 地址<input id="turn-url" type="text" placeholder="如 turn:203.0.113.7:3478 或 203.0.113.7:3478" autocomplete="off"></label>
+    <label>TURN 用户名<input id="turn-username" type="text" autocomplete="off"></label>
+    <label>TURN 密码<input id="turn-credential" type="password" autocomplete="off"></label>
+  </details>
   <button id="connect" type="button">连接</button>
   <p id="status" role="status">未连接</p>
 </section>

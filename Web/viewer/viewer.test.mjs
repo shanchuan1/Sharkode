@@ -232,3 +232,46 @@ test("worker encodes gateway relay refusal as close code 4000+status", async () 
     delete globalThis.WebSocketPair;
   }
 });
+
+test("normalizeTurnUrls expands bare entries to udp+tcp variants", () => {
+  assert.deepEqual(viewer.normalizeTurnUrls("203.0.113.7:3478"),
+    ["turn:203.0.113.7:3478?transport=udp", "turn:203.0.113.7:3478?transport=tcp"]);
+  assert.deepEqual(viewer.normalizeTurnUrls("turn:turn.example.com:3478?transport=udp"),
+    ["turn:turn.example.com:3478?transport=udp"]);
+  assert.deepEqual(viewer.normalizeTurnUrls("turns:turn.example.com:5349"),
+    ["turns:turn.example.com:5349"]);
+  assert.deepEqual(viewer.normalizeTurnUrls(""), []);
+  assert.deepEqual(viewer.normalizeTurnUrls(["turn:a.example.com:3478", "turn:a.example.com:3478"]).length, 2);
+});
+
+test("resolveTurnConfig prefers explicit values and returns null when unset", () => {
+  assert.equal(viewer.resolveTurnConfig({}, { urls: [], username: "", credential: "" }), null);
+  const fromConfig = viewer.resolveTurnConfig(
+    {}, { urls: ["turn:203.0.113.7:3478"], username: "u1", credential: "p1" });
+  assert.equal(fromConfig.username, "u1");
+  assert.equal(fromConfig.urls.length, 2);
+  const explicit = viewer.resolveTurnConfig(
+    { url: "turn:198.51.100.9:3478", username: "u2", credential: "p2" },
+    { urls: ["turn:203.0.113.7:3478"], username: "u1", credential: "p1" });
+  assert.deepEqual(explicit.urls,
+    ["turn:198.51.100.9:3478?transport=udp", "turn:198.51.100.9:3478?transport=tcp"]);
+  assert.equal(explicit.credential, "p2");
+});
+
+test("buildIceServers appends TURN after the STUN entries", () => {
+  const servers = viewer.buildIceServers("gateway.example.com",
+    { urls: ["turn:203.0.113.7:3478?transport=udp"], username: "u", credential: "p" });
+  assert.equal(servers.length, 3);
+  assert.equal(servers[0].urls, "stun:gateway.example.com:443");
+  assert.deepEqual(servers[2],
+    { urls: ["turn:203.0.113.7:3478?transport=udp"], username: "u", credential: "p" });
+  assert.equal(viewer.buildIceServers("gateway.example.com", null).length, 2);
+});
+
+test("usableCandidateLine keeps typ relay candidates for the host", () => {
+  // ApplyBatch (Peer/trickle.go) has no candidate-type filter; it only
+  // requires a global-unicast address, which a TURN allocation has.
+  const relay = "1234567890 1 udp 41885439 203.0.113.7 49160 typ relay raddr 0.0.0.0 rport 0 generation 0 ufrag abcd";
+  assert.equal(viewer.usableCandidateLine(relay), relay);
+  assert.equal(viewer.candidateType(relay), "relay");
+});

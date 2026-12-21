@@ -30,3 +30,4 @@ details{color:var(--muted);font-size:13px}details ol{padding-left:20px}
 #scan-video{width:100%;max-height:60vh;object-fit:cover;border-radius:10px;background:#000}
 #scan-hint{color:var(--muted);margin:10px 0 0}
 #scan-cancel{background:#212b38}
+#turn-panel{margin-top:18px}#turn-panel summary{cursor:pointer;font-size:14px}
