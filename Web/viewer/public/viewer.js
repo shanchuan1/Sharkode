@@ -26,9 +26,9 @@
 //   click/scroll, answered by {"receipt":{"_0":id,"_1":reason?}}. The
 //   gateway authorizes the socket from the Authorization header, which a
 //   browser WebSocket cannot set, so the socket goes through the Worker
-//   proxy (src/worker.js) which injects it. Relay access is policy-gated
-//   server-side (free tier allowed unless RelayMode=off/pro; a 402/403 on
-//   upgrade means relay is not available for the account).
+//   proxy (src/worker.js) which injects it. Relay is a paid/Pro feature:
+//   a free account gets 402 on the openPreview call (verified on device),
+//   which is final — the page says so and does not retry.
 // - Media: host sends H.264 over SRTP when the offer carries an m=video
 //   recvonly section (Peer/video.go enableSender); the browser renders it
 //   with a plain <video> element.
@@ -212,9 +212,15 @@ function iceUfrag(sdp) {
 }
 
 // Candidate line without the "candidate:" prefix, or "" if the host would
-// drop/reject it: ApplyBatch only accepts component-1 UDP (or passive TCP
-// host) candidates with a global-unicast address, so mDNS (.local) and
-// private host candidates from the browser are filtered out here.
+// drop/reject it. ApplyBatch (Peer/trickle.go) skips lines whose address
+// fails netip IsGlobalUnicast, which in Go INCLUDES RFC1918 private, ULA
+// and CGNAT addresses (peer.go adds !IsPrivate explicitly where it wants
+// public-only) — and the native viewers' snapshotLines does no private
+// filtering either. So private host candidates must be exchanged: on the
+// same hotspot/LAN they are the only pair that can connect, and filtering
+// them out (as an earlier version did) leaves only srflx candidates
+// bouncing off the carrier NAT. Only mDNS (.local, unresolvable by the
+// host), loopback, link-local, multicast and unspecified are dropped.
 function usableCandidateLine(line) {
   const fields = String(line || "").trim().split(/\s+/);
   if (fields.length < 8 || fields[1] !== "1") return "";
@@ -224,19 +230,42 @@ function usableCandidateLine(line) {
   if (protocol !== "udp" && !(protocol === "tcp" && type === "host" && /tcptype passive/.test(line))) return "";
   if (/\.local$/i.test(address)) return "";
   if (address.includes(":")) {
-    // IPv6: keep global unicast (2000::/3), drop loopback/link-local/ULA.
+    // IPv6: keep global unicast (2000::/3) and ULA (fc00::/7, same-LAN);
+    // drop loopback, link-local (fe80::/10) and multicast (ff00::/8).
     const head = parseInt(address.split(":")[0] || "0", 16);
-    if (!(head >= 0x2000 && head < 0x4000)) return "";
+    const keep = (head >= 0x2000 && head < 0x4000) || (head & 0xfe00) === 0xfc00;
+    if (!keep) return "";
   } else {
     const parts = address.split(".").map(Number);
     if (parts.length !== 4 || parts.some((n) => !(n >= 0 && n <= 255))) return "";
     const [a, b] = parts;
-    const privateOrReserved = a === 0 || a === 10 || a === 127 || a >= 224
-      || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168)
-      || (a === 169 && b === 254) || (a === 100 && b >= 64 && b <= 127);
-    if (privateOrReserved) return "";
+    // Private (10/8, 172.16/12, 192.168/16) and CGNAT (100.64/10) stay:
+    // the host accepts them and they are the LAN path. Drop only
+    // unspecified, loopback, link-local and multicast/reserved.
+    const unusable = a === 0 || a === 127 || a >= 224 || (a === 169 && b === 254);
+    if (unusable) return "";
   }
   return fields.join(" ");
+}
+
+// "host 10.138.86.9, srflx 203.0.113.7" — addresses, not just counts, so a
+// failed LAN attempt shows whether the computer advertised a LAN address.
+function candidateAddresses(lines) {
+  return lines.map((line) => {
+    const fields = String(line).trim().split(/\s+/);
+    return `${fields[7] || "?"} ${fields[4] || "?"}`;
+  }).join("，") || "无";
+}
+
+// Relay is a paid/Pro feature: the gateway answers 402 (or 403) on the
+// openPreview call / preview socket upgrade for free accounts. That is
+// final for the account — no retry — and the user needs the direct-path
+// checklist instead of a generic failure.
+function relayDeniedAdvice(status) {
+  if (status !== 402 && status !== 403) return null;
+  return `服务器中继为付费功能，当前账号无中继权限（HTTP ${status}），不再重试。`
+    + "直连建议：手机与电脑连同一 WiFi/热点、关闭热点 AP 隔离、"
+    + "Windows 防火墙放行 Sharkode（允许入站 UDP），然后重新连接。";
 }
 
 function candidateType(line) {
@@ -530,6 +559,7 @@ if (typeof module !== "undefined" && module.exports) {
     emailFinishPayload, loginErrorMessage, sealPacket, openPacket, encodeFramed, FrameReassembler,
     gestureAction, clickGesture, scrollGesture, typeGesture, importSecret,
     insertSdpHints, iceUfrag, usableCandidateLine, candidateType, candidateSummary,
+    candidateAddresses, relayDeniedAdvice,
     buildCandidateBatch, parseCandidateBatch,
     parseBplist, encodeBplist, sealRelayMessage, openRelayMessage,
     avcCodecString, buildAvcC };
@@ -579,7 +609,11 @@ if (typeof document !== "undefined") {
           "X-Sharkode-Client": "WebViewer/0.1", "X-Sharkode-Meter": "1", ...extraHeaders },
         body: JSON.stringify(body),
       });
-      if (!response.ok) throw new Error(`网关请求失败（${response.status}）`);
+      if (!response.ok) {
+        const error = new Error(`网关请求失败（${response.status}）`);
+        error.status = response.status;
+        throw error;
+      }
       const text = await response.text();
       return text ? JSON.parse(text) : {};
     }
@@ -664,7 +698,7 @@ if (typeof document !== "undefined") {
       if (!answerState.peerAnswer) throw new Error("电脑未返回 WebRTC answer，可能不支持直连");
       const answerLines = (answerState.peerAnswer.match(/^a=candidate:.+$/gm) || [])
         .map((line) => line.slice("a=candidate:".length));
-      log(`电脑 answer 候选：${candidateSummary(answerLines)}`);
+      log(`电脑 answer 候选：${candidateAddresses(answerLines)}`);
       answerLines.forEach((line) => this.remoteSeen.add(line));
       await this.pc.setRemoteDescription({ type: "answer", sdp: answerState.peerAnswer });
       log(`信令完成（hostPlatform=${answerState.hostPlatform || "?"} mediaPush=${!!answerState.mediaPush}）`);
@@ -715,7 +749,7 @@ if (typeof document !== "undefined") {
           const batch = parseCandidateBatch(state.peerUpdates);
           if (!batch) continue;
           const fresh = batch.lines.filter((line) => !this.remoteSeen.has(line));
-          if (fresh.length) log(`电脑新候选：${candidateSummary(fresh)}`);
+          if (fresh.length) log(`电脑新候选：${candidateAddresses(fresh)}`);
           for (const line of fresh) {
             this.remoteSeen.add(line);
             try { await this.pc.addIceCandidate({ candidate: `candidate:${line}`, sdpMid: mid, sdpMLineIndex: 0 }); }
@@ -760,7 +794,7 @@ if (typeof document !== "undefined") {
     // ---------- Cloud preview relay fallback ----------
 
     async startRelay(reason, attempt = 1) {
-      if (this.closed || this.relay) return;
+      if (this.closed || this.relay || this.relayDenied) return;
       clearTimeout(this.directTimer);
       clearInterval(this.leaseTimer);
       this.leaseDead = true;
@@ -775,10 +809,20 @@ if (typeof document !== "undefined") {
       try {
         await this.openRelay(relay);
       } catch (error) {
-        log(`中继连接失败：${error.message}`);
         if (this.relay === relay) this.relay = null;
         relay.socket?.close();
         relay.decoder?.close();
+        // 402/403 = relay is paid and this account has no access. Final:
+        // no retry, no re-trigger from the later ICE-failed event, and
+        // tell the user the direct-path checklist instead of spamming.
+        const denied = relayDeniedAdvice(error.status ?? relay.deniedStatus);
+        if (denied) {
+          this.relayDenied = true;
+          log(denied);
+          setStatus("直连未通，中继为付费功能（当前账号无权限）");
+          return;
+        }
+        log(`中继连接失败：${error.message}`);
         if (!this.closed && attempt < 2) {
           log("中继重试一次（新会话）…");
           return this.startRelay(reason, attempt + 1);
@@ -819,8 +863,10 @@ if (typeof document !== "undefined") {
         // The Worker encodes a gateway HTTP refusal (402/403/401...) as
         // close code 4000+status, since a browser WebSocket cannot read
         // the upgrade response status itself.
+        if (event.code >= 4000 && event.code < 5000) relay.deniedStatus = event.code - 4000;
         const reason = event.code >= 4000 && event.code < 5000
-          ? `网关拒绝中继（HTTP ${event.code - 4000}，可能是账号无中继权限/策略限制）`
+          ? relayDeniedAdvice(relay.deniedStatus)
+            || `网关拒绝中继（HTTP ${relay.deniedStatus}）`
           : relay.openPreviewOk
             ? "电脑未在 6 秒内加入中继房间（网关已关闭房间）"
             : "中继连接被关闭（通道未打开且电脑未确认）";

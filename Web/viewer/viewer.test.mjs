@@ -88,17 +88,31 @@ test("trickle helpers match Peer/trickle.go candidateUpdate shape", () => {
   const srflx = "1 1 udp 1686052607 203.0.113.7 51234 typ srflx raddr 192.168.1.2 rport 51234";
   const mdns = "2 1 udp 2113937151 abc123.local 51235 typ host";
   const lan = "3 1 udp 2113937151 192.168.1.2 51236 typ host";
+  const hotspot = "5 1 udp 2113937151 10.138.86.9 51238 typ host";
+  const ula = "6 1 udp 2113937151 fd00:1234:ffff::10 51239 typ host";
+  const loopback = "7 1 udp 2113937151 127.0.0.1 51240 typ host";
+  const linkLocal = "8 1 udp 2113937151 fe80::1 51241 typ host";
   const v6 = "4 1 udp 2113937151 2409:8a00::1 51237 typ host";
   assert.equal(viewer.usableCandidateLine(srflx), srflx);
   assert.equal(viewer.usableCandidateLine(mdns), "");
-  assert.equal(viewer.usableCandidateLine(lan), "");
+  // Private/ULA host candidates stay: Host ApplyBatch accepts them
+  // (Go IsGlobalUnicast includes RFC1918/ULA) and they are the LAN path.
+  assert.equal(viewer.usableCandidateLine(lan), lan);
+  assert.equal(viewer.usableCandidateLine(hotspot), hotspot);
+  assert.equal(viewer.usableCandidateLine(ula), ula);
+  assert.equal(viewer.usableCandidateLine(loopback), "");
+  assert.equal(viewer.usableCandidateLine(linkLocal), "");
   assert.equal(viewer.usableCandidateLine(v6), v6);
-  const batch = JSON.parse(viewer.buildCandidateBatch("AbC123", [srflx, mdns, srflx], true));
-  assert.deepEqual(batch, { Generation: "AbC123", Lines: [srflx], Complete: true });
+  const batch = JSON.parse(viewer.buildCandidateBatch("AbC123", [srflx, mdns, srflx, lan], true));
+  assert.deepEqual(batch, { Generation: "AbC123", Lines: [srflx, lan], Complete: true });
   assert.deepEqual(viewer.parseCandidateBatch(JSON.stringify(batch)),
-    { generation: "AbC123", lines: [srflx], complete: true });
+    { generation: "AbC123", lines: [srflx, lan], complete: true });
   assert.equal(viewer.parseCandidateBatch("not json"), null);
   assert.equal(viewer.candidateSummary([srflx, v6]), "srflx×1 host×1");
+  assert.equal(viewer.candidateAddresses([lan, srflx]), "host 192.168.1.2，srflx 203.0.113.7");
+  assert.match(viewer.relayDeniedAdvice(402), /付费功能.*无中继权限.*不再重试/);
+  assert.match(viewer.relayDeniedAdvice(403), /AP 隔离/);
+  assert.equal(viewer.relayDeniedAdvice(500), null);
 });
 
 test("worker proxy only forwards POST /v1/ to public gateway hosts", async () => {
