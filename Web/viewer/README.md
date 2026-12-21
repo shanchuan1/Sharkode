@@ -10,9 +10,11 @@
 - 窗口列表与切换、WebRTC 接收 H.264 视频流并用 `<video>` 渲染
 - 点击、滚轮（`sharkode-input-1` DataChannel）、文字输入（密封的 cloud control 调用，与原生端回退路径一致）
 - 直连租约续期（`peerLease`，每 5 秒）
-- Trickle ICE：offer 带 `a=x-sharkode-trickle:1`，与电脑端按原生端节奏交换候选快照（`peerCandidates` → `peerUpdates`）；连接日志打印本地/电脑候选类型与选中候选对。无 TURN，中继画面（Cloud preview WebSocket）未实现，直连打不通时无兜底
+- Trickle ICE：offer 带 `a=x-sharkode-trickle:1`，与电脑端按原生端节奏交换候选快照（`peerCandidates` → `peerUpdates`）；连接日志打印本地/电脑候选类型与选中候选对。无 TURN
 
-明确不做：语音、文件传输、灵动岛 / 锁屏通知、后台保活、画质自适应与中继画面兜底。
+- 服务器中继兜底（Cloud preview WebSocket）：ICE 失败或 8 秒未连通时自动切换——页面开 `wss /v1/preview/{device}/{session}/viewer`，再发密封调用 `{"openPreview":{"_0":target,"_1":session}}` 请电脑以 host 角色加入同一房间；帧为二进制 plist 的 `{"frames":{"_0":Snapshot}}`，AES-256-GCM 密封（AAD `<device>/<id>/preview/<SESSION>/<role>`），`frame.avcPayload` 为 AVCC 长度前缀 H.264、关键帧带 `avcParameterSets`，页面用 WebCodecs 解码到 canvas；每批回 `{"seen":{"_0":sampledAt}}` 确认（电脑靠它控速），点击/滚轮走 `{"input":{"_0":DesktopAction}}`、文字仍走密封 control 调用。日志会标注直连还是中继。中继权限由服务端策略决定（免费档默认可用，RelayMode=off/pro 时网关回 402/403，页面会提示）
+
+明确不做：语音、文件传输、灵动岛 / 锁屏通知、后台保活、画质自适应。
 
 ## 协议复用（Host 与 Cloud 均未改动）
 
@@ -23,6 +25,7 @@
 | 视频 | offer 带 `m=video` recvonly 且优先 H.264 `packetization-mode=1`，Host 以 SRTP 推流（`Peer/video.go` 的 `enableSender`） |
 | Preview 通道 | `sharkode-preview-1`，4 字节大端长度前缀 JSON；发送 `{"mediaWindow":target,"compactVideo":false,"quality":"auto","selection":uuid}` 选窗口（`Peer/peer.go` 的 `Send`/`attach`） |
 | 输入通道 | `sharkode-input-1`，`DesktopAction` JSON，回执 `{"ID","Reason"}`（`Peer/input_lane.go`） |
+| 中继兜底 | `GET /v1/preview/{device}/{session}/viewer` WebSocket + 密封调用 `openPreview`（`Cloud/preview.go`、`Shared/LivePreview.swift`、`Windows/video_relay.go`）；二进制 plist PreviewMessage，页面自带 plist 编解码 |
 
 ## 部署（Cloudflare Workers）
 
@@ -30,7 +33,8 @@
 
 - 静态页面走 Workers Static Assets；
 - Cloud 网关不返回 CORS 头，浏览器跨源调用会被拦截，所以页面「网关地址」留空时默认走同源代理：`POST /gw/<host>:<port>/v1/...` 由 Worker 转发到配对链接里的 `https://<host>:<port>/v1/...`。手动填写网关地址则直连（需网关自己支持 CORS 或同源）。
-- 代理防滥用：只转发 POST、只允许 `/v1/` 路径、只允许公网域名/公网 IPv4（拒绝 localhost、私网 IP、`.local` 等）、剥离 Cookie 与 Host 头。注意它仍会中继到配对链接指定的任意公网网关，请部署在自己的域名下，不要当作公开服务开放给陌生人。
+- 中继 WebSocket 也走同源代理：`WS /gw/<host>:<port>/v1/preview/<device>/<session>/viewer?token=...` 由 Worker 桥接到网关 `wss`，并把 token 从 query 移到 `Authorization` 头（浏览器 WebSocket 不能自定义头，网关靠这个头鉴权）；只代理 viewer 角色，host 角色拒绝。
+- 代理防滥用：HTTP 只转发 POST、只允许 `/v1/` 路径、只允许公网域名/公网 IPv4（拒绝 localhost、私网 IP、`.local` 等）、剥离 Cookie 与 Host 头。注意它仍会中继到配对链接指定的任意公网网关，请部署在自己的域名下，不要当作公开服务开放给陌生人。
 
 Workers Builds 连接配置：仓库 `shanchuan1/Sharkode`、生产分支 `feat/web-viewer`、根目录 `Web/viewer`、构建命令留空、部署命令 `npx wrangler deploy`。自定义域名（如 `viewer.shanchuan.me`）在控制台 Workers & Pages → sharkode-viewer → Settings → Domains & Routes 绑定。
 

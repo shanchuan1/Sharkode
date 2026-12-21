@@ -6,6 +6,17 @@
 //
 //   POST /gw/<host>:<port>/v1/...  ->  POST https://<host>:<port>/v1/...
 //
+// It also bridges the Cloud preview relay WebSocket:
+//
+//   WS /gw/<host>:<port>/v1/preview/<device>/<session>/viewer?token=...
+//     -> wss://<host>:<port>/v1/preview/<device>/<session>/viewer
+//
+// The gateway authorizes that socket from the Authorization header, which
+// a browser WebSocket cannot set, so the page passes its login token as a
+// query parameter and the Worker moves it into the header (never forwarded
+// in the URL). Only the viewer role is proxied; the host role stays
+// exclusive to the desktop app.
+//
 // <host>:<port> comes from the pairing link. To avoid becoming an open
 // proxy this only forwards POST requests under /v1/, only to public
 // hostnames / public IPv4 addresses, and strips cookies and hop-by-hop
@@ -44,7 +55,59 @@ function parseGatewayTarget(pathname) {
   return { host, port, path };
 }
 
+const PREVIEW_PATH = /^\/v1\/preview\/[0-9a-fA-F-]{36}\/[0-9a-fA-F-]{36}\/viewer$/;
+
+async function proxyPreviewSocket(request, url) {
+  const target = parseGatewayTarget(url.pathname);
+  if (!target || !PREVIEW_PATH.test(target.path)) {
+    return new Response("invalid preview target", { status: 400 });
+  }
+  const token = url.searchParams.get("token") || "";
+  if (!token || token.length > 512 || /\s/.test(token)) {
+    return new Response("missing token", { status: 401 });
+  }
+  let upstream;
+  try {
+    upstream = await fetch(`https://${target.host}:${target.port}${target.path}`, {
+      headers: {
+        Upgrade: "websocket",
+        Authorization: `Bearer ${token}`,
+        "X-Sharkode-Meter": "1",
+        "X-Sharkode-Client": "WebViewer/0.1",
+      },
+      redirect: "manual",
+    });
+  } catch {
+    return new Response("gateway unreachable", { status: 502 });
+  }
+  const gatewaySocket = upstream.webSocket;
+  if (!gatewaySocket) {
+    // Relay policy denial (402/403), bad token (401), room full, etc.:
+    // surface the gateway status so the page log can say why.
+    return new Response("gateway refused relay", { status: upstream.status || 502 });
+  }
+  gatewaySocket.accept();
+  const pair = new WebSocketPair();
+  const [client, server] = Object.values(pair);
+  server.accept();
+  const bridge = (from, to) => {
+    from.addEventListener("message", (event) => {
+      try { to.send(event.data); } catch { /* peer gone; close handler cleans up */ }
+    });
+    from.addEventListener("close", (event) => {
+      try { to.close(event.code >= 1000 && event.code < 5000 ? event.code : 1011); } catch {}
+    });
+    from.addEventListener("error", () => { try { to.close(1011); } catch {} });
+  };
+  bridge(server, gatewaySocket);
+  bridge(gatewaySocket, server);
+  return new Response(null, { status: 101, webSocket: client });
+}
+
 async function proxyGateway(request, url) {
+  if ((request.headers.get("upgrade") || "").toLowerCase() === "websocket") {
+    return proxyPreviewSocket(request, url);
+  }
   if (request.method !== "POST") return new Response("method not allowed", { status: 405 });
   const target = parseGatewayTarget(url.pathname);
   if (!target) return new Response("invalid gateway target", { status: 400 });
@@ -80,4 +143,4 @@ export default {
   },
 };
 
-export { parseGatewayTarget, validGatewayHost };
+export { parseGatewayTarget, validGatewayHost, PREVIEW_PATH };

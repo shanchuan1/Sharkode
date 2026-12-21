@@ -11,8 +11,24 @@
 //   hint a=x-sharkode-trickle:1 or the host never enables candidate exchange
 //   and its answer is an early snapshot; both sides then swap candidate
 //   snapshots {"Generation","Lines","Complete"} via peerCandidates ->
-//   Snapshot.peerUpdates. There is no TURN; the only relay is the encrypted
-//   Cloud preview WebSocket (Cloud/preview.go), not implemented here.
+//   Snapshot.peerUpdates. There is no TURN.
+// - Relay fallback (Cloud/preview.go, Shared/LivePreview.swift,
+//   Windows/video_relay.go): when ICE fails (symmetric NAT / blocked UDP),
+//   the viewer opens wss /v1/preview/{device}/{session}/viewer, then sends
+//   the sealed call {"openPreview":{"_0":target,"_1":session}} so the host
+//   joins the same room as /host. Both directions carry binary-plist
+//   PreviewMessage values sealed with AES-256-GCM (AAD
+//   "<device>/<id>/preview/<SESSION>/<role>"): host -> viewer
+//   {"frames":{"_0":Snapshot}} with frame.avcPayload (AVCC length-prefixed
+//   H.264) + avcParameterSets on keyframes; viewer -> host
+//   {"seen":{"_0":sampledAt}} acknowledgements (the host stops sending
+//   after 16 unacked batches / 5s) and {"input":{"_0":DesktopAction}} for
+//   click/scroll, answered by {"receipt":{"_0":id,"_1":reason?}}. The
+//   gateway authorizes the socket from the Authorization header, which a
+//   browser WebSocket cannot set, so the socket goes through the Worker
+//   proxy (src/worker.js) which injects it. Relay access is policy-gated
+//   server-side (free tier allowed unless RelayMode=off/pro; a 402/403 on
+//   upgrade means relay is not available for the account).
 // - Media: host sends H.264 over SRTP when the offer carries an m=video
 //   recvonly section (Peer/video.go enableSender); the browser renders it
 //   with a plain <video> element.
@@ -243,12 +259,269 @@ function parseCandidateBatch(raw) {
   } catch { return null; }
 }
 
+// ---------- binary plist (relay PreviewMessage wire format) ----------
+//
+// Swift PropertyListEncoder (binary) / Go howett.net/plist encode the relay
+// messages; the browser needs its own codec. Only the types those messages
+// use are supported: dict, array, string, data, bool, int, real, null.
+// Data decodes to Uint8Array; encode takes Uint8Array for data, and a
+// non-integer number (or {real: n} to force) for real.
+
+function parseBplist(bytes) {
+  const buf = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  if (buf.length < 40 || new TextDecoder().decode(buf.slice(0, 6)) !== "bplist") {
+    throw new Error("不是 binary plist");
+  }
+  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  const trailer = buf.length - 32;
+  const offsetSize = buf[trailer + 6];
+  const refSize = buf[trailer + 7];
+  const count = Number(view.getBigUint64(trailer + 8));
+  const top = Number(view.getBigUint64(trailer + 16));
+  const tableAt = Number(view.getBigUint64(trailer + 24));
+  const offsets = [];
+  for (let i = 0; i < count; i++) {
+    let at = tableAt + i * offsetSize, value = 0;
+    for (let j = 0; j < offsetSize; j++) value = value * 256 + buf[at + j];
+    offsets.push(value);
+  }
+  const readInt = (at, size) => {
+    let value = 0;
+    for (let j = 0; j < size; j++) value = value * 256 + buf[at + j];
+    return value;
+  };
+  const readRef = (at) => readInt(at, refSize);
+  function readObject(index, depth) {
+    if (depth > 64 || index >= count) throw new Error("plist 结构无效");
+    const at = offsets[index];
+    const marker = buf[at];
+    const type = marker >> 4;
+    let info = marker & 0x0f;
+    let pos = at + 1;
+    if (info === 0x0f && type !== 0) { // extended length: int object follows
+      const size = 1 << (buf[pos] & 0x0f);
+      info = readInt(pos + 1, size);
+      pos += 1 + size;
+    }
+    switch (type) {
+      case 0x0:
+        if (info === 0) return null;
+        if (info === 8) return false;
+        if (info === 9) return true;
+        return null; // fill / other simple values unused here
+      case 0x1: { // int, 2^info bytes, signed
+        const size = 1 << info;
+        if (size <= 4) {
+          let value = readInt(pos, size);
+          if (buf[pos] & 0x80) value -= 2 ** (size * 8);
+          return value;
+        }
+        return Number(view.getBigInt64(pos));
+      }
+      case 0x2: // real, 2^info bytes
+        return info === 2 ? view.getFloat32(pos) : view.getFloat64(pos);
+      case 0x3: // date: seconds since 2001-01-01
+        return new Date((view.getFloat64(pos) + 978307200) * 1000);
+      case 0x4: // data
+        return buf.slice(pos, pos + info);
+      case 0x5: // ASCII string
+        return new TextDecoder().decode(buf.slice(pos, pos + info));
+      case 0x6: { // UTF-16BE string, info = char count
+        let text = "";
+        for (let i = 0; i < info; i++) text += String.fromCharCode(view.getUint16(pos + i * 2));
+        return text;
+      }
+      case 0x8: // UID
+        return readInt(pos, info + 1);
+      case 0xa: case 0xc: { // array / set
+        const out = [];
+        for (let i = 0; i < info; i++) out.push(readObject(readRef(pos + i * refSize), depth + 1));
+        return out;
+      }
+      case 0xd: { // dict: key refs then value refs
+        const out = {};
+        for (let i = 0; i < info; i++) {
+          const key = readObject(readRef(pos + i * refSize), depth + 1);
+          out[key] = readObject(readRef(pos + (info + i) * refSize), depth + 1);
+        }
+        return out;
+      }
+      default:
+        throw new Error(`不支持的 plist 类型 0x${type.toString(16)}`);
+    }
+  }
+  return readObject(top, 0);
+}
+
+function encodeBplist(value) {
+  const objects = []; // {bytes} per object, index = ref
+  const add = (bytes) => { objects.push(bytes); return objects.length - 1; };
+  const intBytes = (n) => {
+    for (const size of [1, 2, 4, 8]) {
+      if (n >= -(2 ** (size * 8 - 1)) && n < 2 ** (size * 8 - 1)) {
+        const out = new Uint8Array(1 + size);
+        out[0] = 0x10 | Math.log2(size);
+        let v = BigInt(n) & ((1n << BigInt(size * 8)) - 1n);
+        for (let i = size; i >= 1; i--) { out[i] = Number(v & 0xffn); v >>= 8n; }
+        return out;
+      }
+    }
+    throw new Error("plist 整数超出范围");
+  };
+  const lengthMarker = (type, length) => {
+    if (length < 15) return new Uint8Array([(type << 4) | length]);
+    const encoded = intBytes(length);
+    const out = new Uint8Array(1 + encoded.length);
+    out[0] = (type << 4) | 0x0f;
+    out.set(encoded, 1);
+    return out;
+  };
+  const join = (parts) => {
+    const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+    let at = 0;
+    for (const part of parts) { out.set(part, at); at += part.length; }
+    return out;
+  };
+  // Refs are patched after all objects exist; reserve 1-byte refs and grow
+  // only if the graph needs >255 objects (relay messages never do, but
+  // stay correct anyway by re-encoding with the final ref size).
+  function build(refSize) {
+    objects.length = 0;
+    const refBytes = (ref) => {
+      const out = new Uint8Array(refSize);
+      for (let i = refSize - 1; i >= 0; i--) { out[i] = ref & 0xff; ref >>= 8; }
+      return out;
+    };
+    const encode = (v) => {
+      if (v === null || v === undefined) return add(new Uint8Array([0x00]));
+      if (v === true) return add(new Uint8Array([0x09]));
+      if (v === false) return add(new Uint8Array([0x08]));
+      if (typeof v === "number") {
+        if (Number.isInteger(v)) return add(intBytes(v));
+        const out = new Uint8Array(9);
+        out[0] = 0x23;
+        new DataView(out.buffer).setFloat64(1, v);
+        return add(out);
+      }
+      if (v && typeof v === "object" && "real" in v) { // force real (e.g. seen 0)
+        const out = new Uint8Array(9);
+        out[0] = 0x23;
+        new DataView(out.buffer).setFloat64(1, v.real);
+        return add(out);
+      }
+      if (typeof v === "string") {
+        if (/^[\x00-\x7f]*$/.test(v)) {
+          return add(join([lengthMarker(0x5, v.length), new TextEncoder().encode(v)]));
+        }
+        const body = new Uint8Array(v.length * 2);
+        const view = new DataView(body.buffer);
+        for (let i = 0; i < v.length; i++) view.setUint16(i * 2, v.charCodeAt(i));
+        return add(join([lengthMarker(0x6, v.length), body]));
+      }
+      if (v instanceof Uint8Array) return add(join([lengthMarker(0x4, v.length), v]));
+      if (Array.isArray(v)) {
+        const slot = add(null);
+        const refs = v.map(encode);
+        objects[slot] = join([lengthMarker(0xa, v.length), ...refs.map(refBytes)]);
+        return slot;
+      }
+      if (typeof v === "object") {
+        const slot = add(null);
+        const entries = Object.entries(v).filter(([, val]) => val !== undefined);
+        const keyRefs = entries.map(([key]) => encode(key));
+        const valueRefs = entries.map(([, val]) => encode(val));
+        objects[slot] = join([lengthMarker(0xd, entries.length),
+          ...keyRefs.map(refBytes), ...valueRefs.map(refBytes)]);
+        return slot;
+      }
+      throw new Error(`无法编码为 plist：${typeof v}`);
+    };
+    const top = encode(value);
+    return top;
+  }
+  let refSize = 1;
+  let top = build(refSize);
+  while (objects.length > 256 ** refSize) { refSize += 1; top = build(refSize); }
+  const header = new TextEncoder().encode("bplist00");
+  const offsets = [];
+  let at = header.length;
+  for (const object of objects) { offsets.push(at); at += object.length; }
+  const offsetSize = Math.max(1, Math.ceil(Math.log2(at + 1) / 8));
+  const table = new Uint8Array(objects.length * offsetSize);
+  offsets.forEach((offset, i) => {
+    let v = offset;
+    for (let j = offsetSize - 1; j >= 0; j--) { table[i * offsetSize + j] = v & 0xff; v >>= 8; }
+  });
+  const trailer = new Uint8Array(32);
+  const tview = new DataView(trailer.buffer);
+  trailer[6] = offsetSize;
+  trailer[7] = refSize;
+  tview.setBigUint64(8, BigInt(objects.length));
+  tview.setBigUint64(16, BigInt(top));
+  tview.setBigUint64(24, BigInt(at));
+  return join([header, ...objects, table, trailer]);
+}
+
+// ---------- relay (Cloud preview) helpers ----------
+
+// AAD "<device>/<id>/preview/<SESSION>/<role>" (Windows/video_relay.go aad,
+// Shared/LivePreview.swift PreviewWire.direction). Wire packet is a binary
+// plist {id, data: iv||ciphertext} like CloudPacket, but plist not JSON.
+async function sealRelayMessage(key, device, session, role, message) {
+  const id = crypto.randomUUID();
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const aad = new TextEncoder().encode(
+    `${device.toLowerCase()}/${id}/preview/${session.toUpperCase()}/${role}`);
+  const sealed = new Uint8Array(await crypto.subtle.encrypt(
+    { name: "AES-GCM", iv, additionalData: aad }, key, encodeBplist(message)));
+  const joined = new Uint8Array(iv.length + sealed.length);
+  joined.set(iv); joined.set(sealed, iv.length);
+  return encodeBplist({ id: id.toUpperCase(), data: joined });
+}
+
+async function openRelayMessage(key, device, session, role, bytes) {
+  const packet = parseBplist(bytes);
+  if (!packet || typeof packet.id !== "string" || !(packet.data instanceof Uint8Array)) {
+    throw new Error("中继帧格式无效");
+  }
+  const aad = new TextEncoder().encode(
+    `${device.toLowerCase()}/${packet.id.toLowerCase()}/preview/${session.toUpperCase()}/${role}`);
+  const plain = await crypto.subtle.decrypt(
+    { name: "AES-GCM", iv: packet.data.slice(0, 12), additionalData: aad }, key, packet.data.slice(12));
+  return parseBplist(new Uint8Array(plain));
+}
+
+// WebCodecs avc config from SPS/PPS parameter sets (DesktopFrame
+// avcParameterSets): codec string from SPS profile/compat/level bytes and
+// an avcC description with 4-byte NAL lengths (payload is AVCC already).
+function avcCodecString(sps) {
+  if (!sps || sps.length < 4) return "avc1.640028";
+  const hex = (n) => n.toString(16).padStart(2, "0");
+  return `avc1.${hex(sps[1])}${hex(sps[2])}${hex(sps[3])}`;
+}
+
+function buildAvcC(sets) {
+  const [sps, pps] = sets || [];
+  if (!sps?.length || !pps?.length) return null;
+  const out = new Uint8Array(11 + sps.length + pps.length);
+  const view = new DataView(out.buffer);
+  out.set([1, sps[1], sps[2], sps[3], 0xff, 0xe1], 0);
+  view.setUint16(6, sps.length);
+  out.set(sps, 8);
+  out[8 + sps.length] = 1;
+  view.setUint16(9 + sps.length, pps.length);
+  out.set(pps, 11 + sps.length);
+  return out;
+}
+
 if (typeof module !== "undefined" && module.exports) {
   module.exports = { parsePairingLink, resolveGateway, normalizeEmailInput, emailCodePayload,
     emailFinishPayload, loginErrorMessage, sealPacket, openPacket, encodeFramed, FrameReassembler,
     gestureAction, clickGesture, scrollGesture, typeGesture, importSecret,
     insertSdpHints, iceUfrag, usableCandidateLine, candidateType, candidateSummary,
-    buildCandidateBatch, parseCandidateBatch };
+    buildCandidateBatch, parseCandidateBatch,
+    parseBplist, encodeBplist, sealRelayMessage, openRelayMessage,
+    avcCodecString, buildAvcC };
 }
 
 // ---------- browser viewer ----------
@@ -284,6 +557,8 @@ if (typeof document !== "undefined") {
       this.localCandidates = [];
       this.remoteSeen = new Set();
       this.closed = false;
+      this.directTimer = null;
+      this.relay = null; // {session, socket, decoder, configured, gotFrame, lastSeen}
     }
 
     async post(path, body) {
@@ -347,11 +622,14 @@ if (typeof document !== "undefined") {
       };
       this.pc.onconnectionstatechange = () => {
         log(`PeerConnection: ${this.pc.connectionState}`);
-        if (this.pc.connectionState === "connected" || this.pc.connectionState === "failed") {
+        if (this.pc.connectionState === "connected") {
+          clearTimeout(this.directTimer);
           this.logSelectedPair();
+          if (!this.relay) setStatus("直连已建立，等待画面…");
         }
         if (this.pc.connectionState === "failed") {
-          setStatus("直连失败：ICE 未能打通（无 TURN 中继），请看连接日志里的候选类型");
+          this.logSelectedPair();
+          this.startRelay("ICE 直连失败");
         }
       };
       this.preview = this.pc.createDataChannel(PREVIEW_LABEL);
@@ -382,6 +660,15 @@ if (typeof document !== "undefined") {
       // session for 15s and only extends it on peerLease, so renewing late
       // (or never, while ICE is still checking) gets the session closed.
       this.leaseTimer = setInterval(() => this.renewLease(), 5000);
+      // Direct usually connects within a few seconds of the answer; if it
+      // has not in 8s the NAT almost certainly will not let it through
+      // (host closes its pending session at 11.5s), so fall back to the
+      // Cloud preview relay like the native viewers do.
+      this.directTimer = setTimeout(() => {
+        if (!this.closed && this.pc.connectionState !== "connected") {
+          this.startRelay("直连 8 秒未连通");
+        }
+      }, 8000);
       if (this.trickle) this.exchangeCandidates();
       $("connect-panel").hidden = true;
       $("stage-panel").hidden = false;
@@ -458,6 +745,180 @@ if (typeof document !== "undefined") {
       }
     }
 
+    // ---------- Cloud preview relay fallback ----------
+
+    async startRelay(reason) {
+      if (this.closed || this.relay) return;
+      clearTimeout(this.directTimer);
+      clearInterval(this.leaseTimer);
+      this.leaseDead = true;
+      log(`${reason}，切换到服务器中继…`);
+      setStatus("直连未通，正在切换服务器中继…");
+      const session = crypto.randomUUID();
+      const relay = { session, socket: null, decoder: null, configured: false,
+        gotFrame: false, lastSeen: 0, target: this.target };
+      this.relay = relay;
+      try {
+        await this.openRelay(relay);
+      } catch (error) {
+        log(`中继连接失败：${error.message}`);
+        setStatus(`中继连接失败：${error.message}`);
+        if (this.relay === relay) this.relay = null;
+      }
+    }
+
+    async openRelay(relay) {
+      // Browser WebSockets cannot set Authorization, and the gateway
+      // authorizes the preview socket from that header, so the socket
+      // always goes through the same-origin Worker proxy (which injects
+      // the header from the token query parameter), even when an explicit
+      // gateway address was entered for the HTTP calls.
+      const wsBase = `${location.origin.replace(/^http/, "ws")}/gw/${this.pairing.host}:${this.pairing.port}`;
+      const url = `${wsBase}/v1/preview/${this.pairing.device}/${relay.session}/viewer`
+        + `?token=${encodeURIComponent(this.token)}`;
+      const socket = new WebSocket(url);
+      socket.binaryType = "arraybuffer";
+      relay.socket = socket;
+      socket.onmessage = (event) => this.onRelayBytes(relay, new Uint8Array(event.data));
+      socket.onclose = (event) => {
+        if (this.closed || this.relay !== relay) return;
+        log(`中继连接已关闭（code=${event.code}）`);
+        if (!relay.gotFrame) {
+          setStatus("中继连接被关闭：可能是账号无中继权限（免费额度/策略限制）或电脑未加入");
+        } else setStatus("中继连接已断开");
+      };
+      socket.onerror = () => log("中继 WebSocket 出错");
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("中继连接超时")), 8000);
+        socket.onopen = () => { clearTimeout(timer); resolve(); };
+        socket.addEventListener("close", () => {
+          clearTimeout(timer);
+          reject(new Error("中继连接被网关拒绝（可能无中继权限）"));
+        }, { once: true });
+      });
+      log("中继通道已打开，正在请电脑加入…");
+      // Native order (PeerPreview.liveRelay): viewer socket first, then the
+      // sealed openPreview call makes the host dial in as /host; the room
+      // joins both within 6 seconds.
+      const state = await this.call({ openPreview: { _0: relay.target, _1: relay.session } });
+      this.applyState(state);
+      log("电脑已接受中继，等待中继画面…");
+    }
+
+    async onRelayBytes(relay, bytes) {
+      let message;
+      try {
+        message = await openRelayMessage(this.key, this.pairing.device, relay.session, "host", bytes);
+      } catch (error) {
+        log(`中继帧解密失败：${error.message}`);
+        return;
+      }
+      if (message.frames) {
+        const state = message.frames._0;
+        this.applyState(state);
+        const frames = [...(state.motionFrames || []), state.frame].filter(Boolean);
+        for (const frame of frames) this.renderRelayFrame(relay, frame);
+        const last = frames.at(-1);
+        if (last?.sampledAt > relay.lastSeen) {
+          relay.lastSeen = last.sampledAt;
+          // The host paces itself on seen acks (16 unacked batches max,
+          // 5s stall = teardown), so ack every batch like PreviewViewer.
+          this.sendRelay(relay, { seen: { _0: { real: last.sampledAt } } });
+        }
+      } else if (message.receipt) {
+        const reason = message.receipt._1;
+        if (reason) log(`操作被拒绝：${reason}`);
+      }
+    }
+
+    renderRelayFrame(relay, frame) {
+      if (frame.id) this.frame = frame.id;
+      if (!frame.avcPayload?.length) {
+        if (frame.jpeg?.length) this.showRelayJpeg(frame.jpeg);
+        return;
+      }
+      if (typeof VideoDecoder === "undefined") {
+        if (!relay.decoderWarned) {
+          relay.decoderWarned = true;
+          setStatus("此浏览器不支持 WebCodecs，无法解码中继画面");
+        }
+        return;
+      }
+      if (frame.avcParameterSets?.length) {
+        const description = buildAvcC(frame.avcParameterSets);
+        const codec = avcCodecString(frame.avcParameterSets[0]);
+        if (!relay.decoder || relay.codec !== codec) {
+          relay.decoder?.close();
+          relay.codec = codec;
+          relay.decoder = new VideoDecoder({
+            output: (picture) => {
+              const canvas = $("relay-screen");
+              if (canvas.width !== picture.displayWidth || canvas.height !== picture.displayHeight) {
+                canvas.width = picture.displayWidth;
+                canvas.height = picture.displayHeight;
+              }
+              canvas.getContext("2d").drawImage(picture, 0, 0);
+              picture.close();
+              if (!relay.gotFrame) {
+                relay.gotFrame = true;
+                $("screen").hidden = true;
+                canvas.hidden = false;
+                $("stage-hint").hidden = true;
+                setStatus("画面已连接（服务器中继）");
+                log("中继画面已出图");
+              }
+            },
+            error: (error) => log(`中继解码错误：${error.message}`),
+          });
+          relay.decoder.configure({ codec, description, optimizeForLatency: true });
+          relay.configured = true;
+          log(`中继解码器已配置（${codec}）`);
+        }
+      }
+      if (!relay.configured) return; // wait for a keyframe with parameter sets
+      try {
+        relay.decoder.decode(new EncodedVideoChunk({
+          type: frame.avcParameterSets?.length ? "key" : "delta",
+          timestamp: Math.round((frame.sampledAt || 0) * 1e6),
+          data: frame.avcPayload,
+        }));
+      } catch (error) {
+        log(`中继帧解码失败：${error.message}`);
+        relay.configured = false;
+      }
+    }
+
+    showRelayJpeg(jpeg) {
+      const canvas = $("relay-screen");
+      createImageBitmap(new Blob([jpeg], { type: "image/jpeg" })).then((bitmap) => {
+        canvas.width = bitmap.width;
+        canvas.height = bitmap.height;
+        canvas.getContext("2d").drawImage(bitmap, 0, 0);
+        $("screen").hidden = true;
+        canvas.hidden = false;
+        $("stage-hint").hidden = true;
+        if (this.relay && !this.relay.gotFrame) {
+          this.relay.gotFrame = true;
+          setStatus("画面已连接（服务器中继）");
+        }
+      }).catch(() => {});
+    }
+
+    async sendRelay(relay, message) {
+      if (relay.socket?.readyState !== WebSocket.OPEN) return;
+      const wire = await sealRelayMessage(
+        this.key, this.pairing.device, relay.session, "viewer", message);
+      if (relay.socket.readyState === WebSocket.OPEN) relay.socket.send(wire);
+    }
+
+    stopRelay() {
+      const relay = this.relay;
+      this.relay = null;
+      if (!relay) return;
+      relay.socket?.close();
+      relay.decoder?.close();
+    }
+
     applyState(state) {
       if (!state) return;
       if (state.instance) this.instance = state.instance;
@@ -493,6 +954,14 @@ if (typeof document !== "undefined") {
 
     pickWindow(target) {
       this.target = target;
+      if (this.relay) {
+        // The relay publisher is bound to one window per session; switching
+        // means a fresh session + openPreview for the new target.
+        log(`中继切换窗口 ${target}，重新建立中继会话…`);
+        this.stopRelay();
+        this.startRelay("切换窗口");
+        return;
+      }
       if (this.preview?.readyState !== "open") return;
       const pick = { mediaWindow: target, compactVideo: false, quality: "auto", selection: crypto.randomUUID() };
       for (const chunk of encodeFramed(new TextEncoder().encode(JSON.stringify(pick)))) this.preview.send(chunk);
@@ -512,6 +981,18 @@ if (typeof document !== "undefined") {
     async sendGesture(gesture) {
       if (!this.instance || !this.frame) { log("画面未就绪，操作未发送"); return; }
       const action = gestureAction(this.instance, this.frame, gesture);
+      // Relay input lane only accepts click/scroll-class gestures with a
+      // fresh frame token; text keeps using the sealed control call.
+      if (this.relay && (gesture.click || gesture.scroll)) {
+        const relayGesture = gesture.click ? gesture
+          : { scrollPixels: { _0: gesture.scroll._0, _1: gesture.scroll._1,
+              // scrollPixels is ten-thousandths of window height; ~500
+              // per wheel line matches the host's delta*120 wheel units.
+              _2: gesture.scroll._2 * 500 } };
+        await this.sendRelay(this.relay,
+          { input: { _0: { ...action, gesture: relayGesture } } });
+        return;
+      }
       if (this.input?.readyState === "open" && !gesture.type) {
         this.input.send(JSON.stringify(action));
         return;
@@ -522,6 +1003,8 @@ if (typeof document !== "undefined") {
     close() {
       this.closed = true;
       clearInterval(this.leaseTimer);
+      clearTimeout(this.directTimer);
+      this.stopRelay();
       this.pc?.close();
     }
   }
@@ -609,26 +1092,38 @@ if (typeof document !== "undefined") {
     $("stage-panel").hidden = true;
     $("connect-panel").hidden = false;
     $("screen").srcObject = null;
+    $("screen").hidden = false;
+    $("relay-screen").hidden = true;
+    $("stage-hint").hidden = false;
     setStatus("已断开");
   });
 
   $("window-picker").addEventListener("change", (event) => session?.pickWindow(event.target.value));
 
   const stagePoint = (event) => {
-    const rect = $("screen").getBoundingClientRect();
-    const x = (event.clientX - rect.left) / rect.width;
-    const y = (event.clientY - rect.top) / rect.height;
+    const el = event.currentTarget;
+    const rect = el.getBoundingClientRect();
+    // object-fit: contain letterboxes; map through the content box so
+    // clicks land on the window position actually shown.
+    const naturalW = el.videoWidth || el.width || rect.width;
+    const naturalH = el.videoHeight || el.height || rect.height;
+    const scale = Math.min(rect.width / naturalW, rect.height / naturalH);
+    const contentW = naturalW * scale, contentH = naturalH * scale;
+    const x = (event.clientX - rect.left - (rect.width - contentW) / 2) / contentW;
+    const y = (event.clientY - rect.top - (rect.height - contentH) / 2) / contentH;
     return x >= 0 && x <= 1 && y >= 0 && y <= 1 ? [x, y] : null;
   };
-  $("screen").addEventListener("click", (event) => {
-    const point = stagePoint(event);
-    if (point) session?.sendGesture(clickGesture(point[0], point[1])).catch((e) => log(e.message));
-  });
-  $("screen").addEventListener("wheel", (event) => {
-    event.preventDefault();
-    const point = stagePoint(event);
-    if (point) session?.sendGesture(scrollGesture(point[0], point[1], Math.sign(event.deltaY) * 3)).catch((e) => log(e.message));
-  }, { passive: false });
+  for (const id of ["screen", "relay-screen"]) {
+    $(id).addEventListener("click", (event) => {
+      const point = stagePoint(event);
+      if (point) session?.sendGesture(clickGesture(point[0], point[1])).catch((e) => log(e.message));
+    });
+    $(id).addEventListener("wheel", (event) => {
+      event.preventDefault();
+      const point = stagePoint(event);
+      if (point) session?.sendGesture(scrollGesture(point[0], point[1], Math.sign(event.deltaY) * 3)).catch((e) => log(e.message));
+    }, { passive: false });
+  }
 
   $("text-form").addEventListener("submit", async (event) => {
     event.preventDefault();

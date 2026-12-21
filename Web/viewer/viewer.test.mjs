@@ -112,3 +112,61 @@ test("worker proxy only forwards POST /v1/ to public gateway hosts", async () =>
   assert.equal(parseGatewayTarget("/gw/gateway.example.com:99999/v1/login"), null);
   assert.equal(parseGatewayTarget("/gw/gateway.example.com:443/v1/../secret"), null);
 });
+
+test("binary plist codec matches Swift/Go PreviewMessage encoding", () => {
+  // Fixture produced by Python plistlib (same bplist00 format as Swift
+  // PropertyListEncoder and howett.net/plist) for a relay frames message.
+  const fixture = Buffer.from(
+    "YnBsaXN0MDDRAQJWZnJhbWVz0QMEUl8w1gUGBwgJCgsMGxwdHFhjb21wdXRlclVmcmFtZVxob3N0UGxhdGZvcm1caW5wdXRFbmFibGVkWGluc3RhbmNlWW1lZGlhUHVzaGJccV3d1g0ODxAREhMWFxgZGl8QEGF2Y1BhcmFtZXRlclNldHNaYXZjUGF5bG9hZFJpZFRqcGVnWXNhbXBsZWRBdFZ0YXJnZXSiFBVEZ2QAKERo7jyASQAAAAVliIQA/18QJDEyM0U0NTY3LUU4OUItMTJEMy1BNDU2LTQyNjYxNDE3NDAwMUAjQF7gAAAAAABVQ29kZXhXd2luZG93cwlfECQxMjNFNDU2Ny1FODlCLTEyRDMtQTQ1Ni00MjY2MTQxNzQwMDAACAALABIAFQAYACUALgA0AEEATgBXAGEAZgBzAIYAkQCUAJkAowCqAK0AsgC3AMEA6ADpAPIA+AEAAQEAAAAAAAACAQAAAAAAAAAeAAAAAAAAAAAAAAAAAAABKA==",
+    "base64");
+  const snap = viewer.parseBplist(new Uint8Array(fixture)).frames._0;
+  assert.equal(snap.computer, "山川");
+  assert.equal(snap.hostPlatform, "windows");
+  assert.equal(snap.mediaPush, true);
+  assert.equal(snap.frame.sampledAt, 123.5);
+  assert.deepEqual([...snap.frame.avcPayload], [0, 0, 0, 5, 0x65, 0x88, 0x84, 0, 0xff]);
+  assert.deepEqual(snap.frame.avcParameterSets.map((s) => [...s]),
+    [[0x67, 0x64, 0, 0x28], [0x68, 0xee, 0x3c, 0x80]]);
+  // seen ack encodes byte-identically to plistlib, real forced for _0.
+  const seen = viewer.encodeBplist({ seen: { _0: { real: 123.5 } } });
+  assert.equal(Buffer.from(seen).toString("base64"),
+    "YnBsaXN0MDDRAQJUc2VlbtEDBFJfMCNAXuAAAAAAAAgLEBMWAAAAAAAAAQEAAAAAAAAABQAAAAAAAAAAAAAAAAAAAB8=");
+  // Round-trip the shapes viewer sends: input action + receipt parse.
+  const action = { input: { _0: { id: "A", instance: "B", frame: "C",
+    gesture: { click: { _0: 0.5, _1: 0.25 } } } } };
+  assert.deepEqual(viewer.parseBplist(viewer.encodeBplist(action)), action);
+  assert.throws(() => viewer.parseBplist(new Uint8Array([1, 2, 3])), /binary plist/);
+});
+
+test("relay seal/open round-trip with preview AAD binding", async () => {
+  const key = await viewer.importSecret(new Uint8Array(32).fill(9));
+  const session = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+  const wire = await viewer.sealRelayMessage(key, DEVICE, session, "viewer",
+    { seen: { _0: { real: 1.5 } } });
+  assert.deepEqual(await viewer.openRelayMessage(key, DEVICE, session, "viewer", wire),
+    { seen: { _0: 1.5 } });
+  // Host-direction frames must not open as viewer messages and vice versa.
+  await assert.rejects(viewer.openRelayMessage(key, DEVICE, session, "host", wire));
+  await assert.rejects(viewer.openRelayMessage(key, DEVICE,
+    "bbbbbbbb-cccc-dddd-eeee-ffffffffffff", "viewer", wire));
+});
+
+test("avcC description and codec string from parameter sets", () => {
+  const sps = new Uint8Array([0x67, 0x64, 0x00, 0x28, 0xac]);
+  const pps = new Uint8Array([0x68, 0xee, 0x3c, 0x80]);
+  assert.equal(viewer.avcCodecString(sps), "avc1.640028");
+  assert.deepEqual([...viewer.buildAvcC([sps, pps])],
+    [1, 0x64, 0, 0x28, 0xff, 0xe1, 0, 5, ...sps, 1, 0, 4, ...pps]);
+  assert.equal(viewer.buildAvcC([]), null);
+});
+
+test("worker only bridges viewer-role preview sockets", async () => {
+  const { parseGatewayTarget, PREVIEW_PATH } = await import("./src/worker.js");
+  const device = "123e4567-e89b-12d3-a456-426614174000";
+  const session = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+  const ok = parseGatewayTarget(`/gw/gateway.example.com:443/v1/preview/${device}/${session}/viewer`);
+  assert.ok(PREVIEW_PATH.test(ok.path));
+  assert.equal(PREVIEW_PATH.test(`/v1/preview/${device}/${session}/host`), false);
+  assert.equal(PREVIEW_PATH.test(`/v1/preview/${device}/${session}/viewer/extra`), false);
+  assert.equal(PREVIEW_PATH.test("/v1/preview/../viewer"), false);
+});
