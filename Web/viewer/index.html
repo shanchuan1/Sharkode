@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow"><meta name="referrer" content="no-referrer">
+<title>Sharkode Web Viewer</title>
+<link rel="icon" href="/media/fin.png"><link rel="stylesheet" href="viewer.css">
+<script defer src="viewer.js"></script></head>
+<body>
+<header><img src="/media/fin.png" alt=""><strong>Sharkode</strong><span>Web Viewer</span></header>
+<main>
+<section id="connect-panel">
+  <h1>网页版接管</h1>
+  <p class="hint">免安装临时查看并操作已配对电脑上的 Codex / Cursor 窗口。画面经 WebRTC 直连传输，信令复用现有 Cloud 账号与配对。</p>
+  <label>网关地址<input id="gateway" type="url" placeholder="https://gateway.example.com" autocomplete="url"></label>
+  <label>账号<input id="username" type="text" autocomplete="username"></label>
+  <label>密码<input id="password" type="password" autocomplete="current-password"></label>
+  <label>配对链接<textarea id="pairing" rows="3" placeholder="粘贴电脑端的 sharkode:// 配对链接"></textarea></label>
+  <button id="connect" type="button">连接</button>
+  <p id="status" role="status">未连接</p>
+</section>
+<section id="stage-panel" hidden>
+  <div class="toolbar">
+    <select id="window-picker" aria-label="选择窗口"></select>
+    <button id="disconnect" type="button">断开</button>
+  </div>
+  <div id="stage">
+    <video id="screen" autoplay playsinline muted></video>
+    <p id="stage-hint">等待画面…</p>
+  </div>
+  <form id="text-form">
+    <input id="text-input" type="text" placeholder="输入文字发送到电脑" autocomplete="off">
+    <button type="submit">发送</button>
+  </form>
+  <p class="hint">点击画面 = 点击电脑窗口对应位置；滚轮 = 滚动。语音、文件传输与原生通知不在网页版范围内。</p>
+</section>
+<details><summary>连接日志</summary><ol id="log"></ol></details>
+</main>
+</body></html>
