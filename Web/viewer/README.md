@@ -12,7 +12,7 @@
 - 直连租约续期（`peerLease`，每 5 秒）
 - Trickle ICE：offer 带 `a=x-sharkode-trickle:1`，与电脑端按原生端节奏交换候选快照（`peerCandidates` → `peerUpdates`）；连接日志打印本地/电脑候选类型与选中候选对。无 TURN
 
-- 服务器中继兜底（Cloud preview WebSocket）：ICE 失败或 8 秒未连通时自动切换——页面开 `wss /v1/preview/{device}/{session}/viewer`，再发密封调用 `{"openPreview":{"_0":target,"_1":session}}` 请电脑以 host 角色加入同一房间；帧为二进制 plist 的 `{"frames":{"_0":Snapshot}}`，AES-256-GCM 密封（AAD `<device>/<id>/preview/<SESSION>/<role>`），`frame.avcPayload` 为 AVCC 长度前缀 H.264、关键帧带 `avcParameterSets`，页面用 WebCodecs 解码到 canvas；每批回 `{"seen":{"_0":sampledAt}}` 确认（电脑靠它控速），点击/滚轮走 `{"input":{"_0":DesktopAction}}`、文字仍走密封 control 调用。日志会标注直连还是中继。中继权限由服务端策略决定（免费档默认可用，RelayMode=off/pro 时网关回 402/403，页面会提示）
+- 服务器中继兜底（Cloud preview WebSocket）：ICE 失败或 8 秒未连通时自动切换——页面开 `wss /v1/preview/{device}/{session}/viewer` 的同时并行发密封调用（不能等 socket open：网关等电脑入房才完成升级、电脑等 openPreview 才入房，串行会死锁到 6 秒房间超时；原生端同样并行） `{"openPreview":{"_0":target,"_1":session}}` 请电脑以 host 角色加入同一房间；帧为二进制 plist 的 `{"frames":{"_0":Snapshot}}`，AES-256-GCM 密封（AAD `<device>/<id>/preview/<SESSION>/<role>`），`frame.avcPayload` 为 AVCC 长度前缀 H.264、关键帧带 `avcParameterSets`，页面用 WebCodecs 解码到 canvas；每批回 `{"seen":{"_0":sampledAt}}` 确认（电脑靠它控速），点击/滚轮走 `{"input":{"_0":DesktopAction}}`、文字仍走密封 control 调用。日志会标注直连还是中继。中继权限由服务端策略决定（免费档默认可用，RelayMode=off/pro 时网关回 402/403，Worker 把状态编码为 WS 关闭码 4000+状态，页面日志会打印；中继失败会自动重试一次）
 
 明确不做：语音、文件传输、灵动岛 / 锁屏通知、后台保活、画质自适应。
 

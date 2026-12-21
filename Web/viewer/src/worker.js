@@ -82,9 +82,16 @@ async function proxyPreviewSocket(request, url) {
   }
   const gatewaySocket = upstream.webSocket;
   if (!gatewaySocket) {
-    // Relay policy denial (402/403), bad token (401), room full, etc.:
-    // surface the gateway status so the page log can say why.
-    return new Response("gateway refused relay", { status: upstream.status || 502 });
+    // Relay policy denial (402/403), bad token (401), room full, etc.
+    // A browser WebSocket cannot read the upgrade response status, so
+    // accept the client socket and immediately close it with
+    // 4000+status; the page log can then say exactly why.
+    const status = upstream.status || 502;
+    const pair = new WebSocketPair();
+    const [client, server] = Object.values(pair);
+    server.accept();
+    try { server.close(4000 + Math.min(status, 999), "gateway refused relay"); } catch {}
+    return new Response(null, { status: 101, webSocket: client });
   }
   gatewaySocket.accept();
   const pair = new WebSocketPair();
@@ -95,7 +102,12 @@ async function proxyPreviewSocket(request, url) {
       try { to.send(event.data); } catch { /* peer gone; close handler cleans up */ }
     });
     from.addEventListener("close", (event) => {
-      try { to.close(event.code >= 1000 && event.code < 5000 ? event.code : 1011); } catch {}
+      // close() only accepts 1000 or 3000-4999; a gateway room timeout
+      // arrives as 1006 (no close frame), which must map to 1011 or the
+      // client socket is left hanging.
+      const code = event.code === 1000 || (event.code >= 3000 && event.code < 5000)
+        ? event.code : 1011;
+      try { to.close(code); } catch {}
     });
     from.addEventListener("error", () => { try { to.close(1011); } catch {} });
   };
@@ -113,7 +125,8 @@ async function proxyGateway(request, url) {
   if (!target) return new Response("invalid gateway target", { status: 400 });
 
   const headers = new Headers();
-  for (const name of ["content-type", "authorization", "accept"]) {
+  for (const name of ["content-type", "authorization", "accept",
+    "x-sharkode-client", "x-sharkode-meter", "x-sharkode-video", "x-sharkode-picture"]) {
     const value = request.headers.get(name);
     if (value) headers.set(name, value);
   }

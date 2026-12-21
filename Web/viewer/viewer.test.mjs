@@ -181,3 +181,40 @@ test("classifyScannedText accepts pairing links and rejects other QR content", (
     { ok: false, reason: "incomplete" });
   assert.deepEqual(viewer.classifyScannedText(""), { ok: false, reason: "empty" });
 });
+
+test("worker encodes gateway relay refusal as close code 4000+status", async () => {
+  const worker = (await import("./src/worker.js")).default;
+  const closes = [];
+  globalThis.WebSocketPair = class {
+    constructor() {
+      const make = () => ({
+        accept() {}, addEventListener() {},
+        close(code) { closes.push(code); },
+      });
+      this[0] = make(); this[1] = make();
+    }
+  };
+  const realFetch = globalThis.fetch;
+  const RealResponse = globalThis.Response;
+  // Node's Response rejects status 101; Workers allows it for upgrades.
+  globalThis.Response = class extends RealResponse {
+    constructor(body, init = {}) {
+      super(body, { ...init, status: init.status === 101 ? 200 : init.status });
+      this.upgradeStatus = init.status;
+    }
+  };
+  globalThis.fetch = async () => ({ status: 402, webSocket: null });
+  try {
+    const device = "123e4567-e89b-12d3-a456-426614174000";
+    const session = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+    const response = await worker.fetch(new Request(
+      `https://viewer.example.com/gw/gateway.example.com:443/v1/preview/${device}/${session}/viewer?token=abc`,
+      { headers: { Upgrade: "websocket" } }), { ASSETS: { fetch: async () => new Response("x") } });
+    assert.equal(response.upgradeStatus, 101);
+    assert.deepEqual(closes, [4402]);
+  } finally {
+    globalThis.fetch = realFetch;
+    globalThis.Response = RealResponse;
+    delete globalThis.WebSocketPair;
+  }
+});

@@ -572,10 +572,11 @@ if (typeof document !== "undefined") {
       this.relay = null; // {session, socket, decoder, configured, gotFrame, lastSeen}
     }
 
-    async post(path, body) {
+    async post(path, body, extraHeaders) {
       const response = await fetch(`${this.gateway}/v1/${path}`, {
         method: "POST",
-        headers: { "Content-Type": "application/json", Authorization: `Bearer ${this.token}` },
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${this.token}`,
+          "X-Sharkode-Client": "WebViewer/0.1", "X-Sharkode-Meter": "1", ...extraHeaders },
         body: JSON.stringify(body),
       });
       if (!response.ok) throw new Error(`网关请求失败（${response.status}）`);
@@ -584,11 +585,11 @@ if (typeof document !== "undefined") {
     }
 
     // One sealed request/response exchange with the host via the gateway.
-    async call(request) {
+    async call(request, extraHeaders) {
       const id = crypto.randomUUID();
       const packet = await sealPacket(this.key, this.pairing.device, id, "call",
         { request, expires: Date.now() / 1000 + 15 });
-      const reply = await this.post(`devices/${this.pairing.device}/call`, packet);
+      const reply = await this.post(`devices/${this.pairing.device}/call`, packet, extraHeaders);
       if (!reply.id || reply.id.toLowerCase() !== id) throw new Error("回执与请求不匹配");
       const result = await openPacket(this.key, this.pairing.device, reply, "reply");
       if (result.rejected) throw new Error(result.rejected._0 || "电脑拒绝了请求");
@@ -758,7 +759,7 @@ if (typeof document !== "undefined") {
 
     // ---------- Cloud preview relay fallback ----------
 
-    async startRelay(reason) {
+    async startRelay(reason, attempt = 1) {
       if (this.closed || this.relay) return;
       clearTimeout(this.directTimer);
       clearInterval(this.leaseTimer);
@@ -767,14 +768,22 @@ if (typeof document !== "undefined") {
       setStatus("直连未通，正在切换服务器中继…");
       const session = crypto.randomUUID();
       const relay = { session, socket: null, decoder: null, configured: false,
-        gotFrame: false, lastSeen: 0, target: this.target };
+        gotFrame: false, lastSeen: 0, target: this.target,
+        opened: false, openPreviewOk: false, failed: null, settle: null,
+        startedAt: Date.now() };
       this.relay = relay;
       try {
         await this.openRelay(relay);
       } catch (error) {
         log(`中继连接失败：${error.message}`);
-        setStatus(`中继连接失败：${error.message}`);
         if (this.relay === relay) this.relay = null;
+        relay.socket?.close();
+        relay.decoder?.close();
+        if (!this.closed && attempt < 2) {
+          log("中继重试一次（新会话）…");
+          return this.startRelay(reason, attempt + 1);
+        }
+        setStatus(`中继连接失败：${error.message}`);
       }
     }
 
@@ -790,30 +799,58 @@ if (typeof document !== "undefined") {
       const socket = new WebSocket(url);
       socket.binaryType = "arraybuffer";
       relay.socket = socket;
+      const elapsed = () => ((Date.now() - relay.startedAt) / 1000).toFixed(1);
+      // Resolves on first frame, rejects on socket close / timeout. The
+      // close handler records the reason so a failure that lands while the
+      // openPreview call is still in flight is not lost.
+      const settled = new Promise((resolve, reject) => {
+        relay.settle = { resolve, reject };
+      });
+      settled.catch(() => {}); // handled by the await below / startRelay
+      socket.onopen = () => {
+        relay.opened = true;
+        log(`中继通道已打开（${elapsed()}s），等待电脑加入房间…`);
+      };
       socket.onmessage = (event) => this.onRelayBytes(relay, new Uint8Array(event.data));
       socket.onclose = (event) => {
         if (this.closed || this.relay !== relay) return;
-        log(`中继连接已关闭（code=${event.code}）`);
-        if (!relay.gotFrame) {
-          setStatus("中继连接被关闭：可能是账号无中继权限（免费额度/策略限制）或电脑未加入");
-        } else setStatus("中继连接已断开");
+        log(`中继连接已关闭（code=${event.code}，${elapsed()}s，通道${relay.opened ? "曾打开" : "未打开"}）`);
+        if (relay.gotFrame) { setStatus("中继连接已断开"); return; }
+        // The Worker encodes a gateway HTTP refusal (402/403/401...) as
+        // close code 4000+status, since a browser WebSocket cannot read
+        // the upgrade response status itself.
+        const reason = event.code >= 4000 && event.code < 5000
+          ? `网关拒绝中继（HTTP ${event.code - 4000}，可能是账号无中继权限/策略限制）`
+          : relay.openPreviewOk
+            ? "电脑未在 6 秒内加入中继房间（网关已关闭房间）"
+            : "中继连接被关闭（通道未打开且电脑未确认）";
+        relay.failed = new Error(reason);
+        relay.settle?.reject(relay.failed);
       };
       socket.onerror = () => log("中继 WebSocket 出错");
-      await new Promise((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error("中继连接超时")), 8000);
-        socket.onopen = () => { clearTimeout(timer); resolve(); };
-        socket.addEventListener("close", () => {
-          clearTimeout(timer);
-          reject(new Error("中继连接被网关拒绝（可能无中继权限）"));
-        }, { once: true });
-      });
-      log("中继通道已打开，正在请电脑加入…");
-      // Native order (PeerPreview.liveRelay): viewer socket first, then the
-      // sealed openPreview call makes the host dial in as /host; the room
-      // joins both within 6 seconds.
-      const state = await this.call({ openPreview: { _0: relay.target, _1: relay.session } });
+      // Do NOT wait for socket.onopen before openPreview: the gateway
+      // holds the viewer upgrade until the host joins the room, and the
+      // host only joins after openPreview, so gating on onopen deadlocks
+      // until the gateway's 6s room timeout closes the socket (1006).
+      // Native does the same: PreviewWire.resume() then immediately the
+      // openPreview exchange (PeerPreview.liveRelay).
+      log("正在请电脑加入中继（与通道建立并行）…");
+      const state = await this.call(
+        { openPreview: { _0: relay.target, _1: relay.session } },
+        { "X-Sharkode-Video": "relay", "X-Sharkode-Picture": "open" });
+      relay.openPreviewOk = true;
       this.applyState(state);
-      log("电脑已接受中继，等待中继画面…");
+      log(`电脑已接受中继（instance=${state.instance || "?"}，窗口 ${this.windows?.length ?? "?"} 个，${elapsed()}s），等待中继画面…`);
+      if (relay.failed) throw relay.failed;
+      const timer = setTimeout(() => {
+        relay.settle?.reject(new Error(
+          `中继等待超时（通道${relay.opened ? "已打开" : "未打开"}，电脑${relay.openPreviewOk ? "已接受" : "未确认"}，无画面）`));
+      }, 12000);
+      try {
+        await settled;
+      } finally {
+        clearTimeout(timer);
+      }
     }
 
     async onRelayBytes(relay, bytes) {
@@ -877,6 +914,7 @@ if (typeof document !== "undefined") {
                 $("stage-hint").hidden = true;
                 setStatus("画面已连接（服务器中继）");
                 log("中继画面已出图");
+                relay.settle?.resolve();
               }
             },
             error: (error) => log(`中继解码错误：${error.message}`),
@@ -911,6 +949,8 @@ if (typeof document !== "undefined") {
         if (this.relay && !this.relay.gotFrame) {
           this.relay.gotFrame = true;
           setStatus("画面已连接（服务器中继）");
+          log("中继画面已出图");
+          this.relay.settle?.resolve();
         }
       }).catch(() => {});
     }
@@ -926,6 +966,7 @@ if (typeof document !== "undefined") {
       const relay = this.relay;
       this.relay = null;
       if (!relay) return;
+      relay.settle?.reject(new Error("中继已停止"));
       relay.socket?.close();
       relay.decoder?.close();
     }
