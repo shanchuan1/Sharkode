@@ -61,6 +61,25 @@ test("resolveGateway defaults to the same-origin /gw proxy", () => {
     "https://gw.example.com");
 });
 
+test("email-code login payloads match Cloud emailForm (purpose=login)", () => {
+  assert.equal(viewer.normalizeEmailInput("  User@Example.COM "), "user@example.com");
+  assert.equal(viewer.normalizeEmailInput("not-an-email"), "");
+  assert.equal(viewer.normalizeEmailInput("a@b"), "");
+  assert.deepEqual(viewer.emailCodePayload("user@example.com"),
+    { email: "user@example.com", purpose: "login", language: "zh-CN" });
+  assert.deepEqual(viewer.emailFinishPayload("user@example.com", " 012345 "),
+    { email: "user@example.com", purpose: "login", language: "zh-CN", code: "012345" });
+});
+
+test("loginErrorMessage maps gateway statuses to readable hints", () => {
+  assert.match(viewer.loginErrorMessage("code", 429, ""), /太频繁/);
+  assert.match(viewer.loginErrorMessage("code", 503, "mail_unavailable"), /邮件服务/);
+  assert.match(viewer.loginErrorMessage("code", 503, "email_login_disabled"), /关闭邮箱登录/);
+  assert.match(viewer.loginErrorMessage("finish", 422, "invalid_code"), /验证码不正确/);
+  assert.match(viewer.loginErrorMessage("finish", 403, ""), /封禁/);
+  assert.match(viewer.loginErrorMessage("login", 401, ""), /没有密码/);
+});
+
 test("worker proxy only forwards POST /v1/ to public gateway hosts", async () => {
   const { parseGatewayTarget } = await import("./src/worker.js");
   assert.deepEqual(parseGatewayTarget("/gw/gateway.example.com:443/v1/login"),

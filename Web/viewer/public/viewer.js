@@ -1,7 +1,9 @@
 // Sharkode Web Viewer (MVP).
 //
 // Reuses the existing protocol unchanged:
-// - Cloud gateway: POST /v1/login, then AES-256-GCM sealed envelopes to
+// - Cloud gateway: email-code login (POST /v1/email/code -> /v1/email/finish,
+//   purpose=login; OTP-only accounts have no password) or POST /v1/login,
+//   then AES-256-GCM sealed envelopes to
 //   POST /v1/devices/{device}/call (see Shared/Account.swift CloudPacket).
 // - Signalling: {"peerOffer":{"_0":linkId,"_1":sdp}} -> Snapshot.peerAnswer,
 //   lease renewed with {"peerLease":{"_0":linkId}} (see Android DirectPreview).
@@ -44,6 +46,36 @@ function resolveGateway(value, pairing, origin) {
   // Default: same-origin proxy in the Worker (src/worker.js), because the
   // Cloud gateway sends no CORS headers and direct cross-origin calls fail.
   return `${origin}/gw/${pairing.host}:${pairing.port}`;
+}
+
+// Email-code login (Cloud/email_accounts.go): purpose=login both signs in
+// existing verified-email accounts and creates an OTP-only account for a new
+// email. register is a separate flow that also sets a password; not used here.
+function normalizeEmailInput(value) {
+  const email = String(value || "").trim().toLowerCase();
+  return /^[a-z0-9._@+-]+@[a-z0-9.-]+\.[a-z]{2,}$/.test(email) ? email : "";
+}
+
+function emailCodePayload(email) {
+  return { email, purpose: "login", language: "zh-CN" };
+}
+function emailFinishPayload(email, code) {
+  return { email, purpose: "login", language: "zh-CN", code: String(code || "").trim() };
+}
+
+// Map gateway status codes to readable messages. step: "code" | "finish" | "login".
+function loginErrorMessage(step, status, bodyText) {
+  const body = String(bodyText || "").trim();
+  if (status === 429) return step === "code"
+    ? "发送太频繁，请等 1 分钟再试" : "尝试太频繁，请稍后再试";
+  if (status === 503) return body === "email_login_disabled"
+    ? "网关已关闭邮箱登录，请改用账号密码或联系管理员" : "邮件服务暂不可用，请稍后再试";
+  if (step === "finish" && status === 422) return "验证码不正确或已过期，请重新发送";
+  if (step === "finish" && status === 403) return "该邮箱已被封禁，无法登录";
+  if (step === "code" && status === 400) return "邮箱格式不正确";
+  if (step === "login" && status === 401) return "账号或密码不正确（邮箱验证码创建的账号没有密码，请切换登录方式）";
+  if (step === "login" && status === 400) return "账号格式不正确";
+  return `登录失败（${status}）`;
 }
 
 function base64ToBytes(text) {
@@ -133,7 +165,8 @@ const scrollGesture = (x, y, delta) => ({ scroll: { _0: x, _1: y, _2: delta } })
 const typeGesture = (text) => ({ type: { _0: text, _1: true } });
 
 if (typeof module !== "undefined" && module.exports) {
-  module.exports = { parsePairingLink, resolveGateway, sealPacket, openPacket, encodeFramed, FrameReassembler,
+  module.exports = { parsePairingLink, resolveGateway, normalizeEmailInput, emailCodePayload,
+    emailFinishPayload, loginErrorMessage, sealPacket, openPacket, encodeFramed, FrameReassembler,
     gestureAction, clickGesture, scrollGesture, typeGesture, importSecret };
 }
 
@@ -319,19 +352,76 @@ if (typeof document !== "undefined") {
     }
   }
 
+  let loginMode = "email";
+  const setLoginMode = (mode) => {
+    loginMode = mode;
+    $("tab-email").setAttribute("aria-selected", String(mode === "email"));
+    $("tab-password").setAttribute("aria-selected", String(mode === "password"));
+    $("login-email").hidden = mode !== "email";
+    $("login-password").hidden = mode !== "password";
+  };
+  $("tab-email").addEventListener("click", () => setLoginMode("email"));
+  $("tab-password").addEventListener("click", () => setLoginMode("password"));
+
+  const gatewayForPairing = () => {
+    const pairing = parsePairingLink($("pairing").value);
+    return { pairing, gateway: resolveGateway($("gateway").value, pairing, location.origin) };
+  };
+  const postJson = async (gateway, path, payload) => fetch(`${gateway.replace(/\/$/, "")}/v1/${path}`, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
+  });
+
+  let codeCooldown = null;
+  $("send-code").addEventListener("click", async () => {
+    const button = $("send-code");
+    try {
+      const email = normalizeEmailInput($("email").value);
+      if (!email) throw new Error("请填写正确的邮箱");
+      const { gateway } = gatewayForPairing();
+      button.disabled = true;
+      setStatus("正在发送验证码…");
+      const response = await postJson(gateway, "email/code", emailCodePayload(email));
+      if (!response.ok) throw new Error(loginErrorMessage("code", response.status, await response.text()));
+      setStatus("验证码已发送，请查收邮箱（10 分钟内有效）");
+      $("email-code").focus();
+      let left = 60;
+      button.textContent = `${left} 秒后可重发`;
+      codeCooldown = setInterval(() => {
+        left -= 1;
+        if (left <= 0) {
+          clearInterval(codeCooldown); codeCooldown = null;
+          button.disabled = false; button.textContent = "发送验证码";
+        } else button.textContent = `${left} 秒后可重发`;
+      }, 1000);
+    } catch (error) {
+      if (!codeCooldown) button.disabled = false;
+      setStatus(`发送失败：${error.message}`);
+    }
+  });
+
   $("connect").addEventListener("click", async () => {
     const button = $("connect");
     button.disabled = true;
     try {
-      const pairing = parsePairingLink($("pairing").value);
-      const gateway = resolveGateway($("gateway").value, pairing, location.origin);
+      const { pairing, gateway } = gatewayForPairing();
       setStatus("正在登录…");
-      const response = await fetch(`${gateway.replace(/\/$/, "")}/v1/login`, {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ username: $("username").value.trim(), password: $("password").value }),
-      });
-      if (!response.ok) throw new Error(`登录失败（${response.status}）`);
-      const { token } = await response.json();
+      let token;
+      if (loginMode === "email") {
+        const email = normalizeEmailInput($("email").value);
+        if (!email) throw new Error("请填写正确的邮箱");
+        const code = $("email-code").value.trim();
+        if (!/^\d{6}$/.test(code)) throw new Error("请填写 6 位验证码（没收到先点发送验证码）");
+        const response = await postJson(gateway, "email/finish", emailFinishPayload(email, code));
+        if (!response.ok) throw new Error(loginErrorMessage("finish", response.status, await response.text()));
+        ({ token } = await response.json());
+      } else {
+        const response = await postJson(gateway, "login",
+          { username: $("username").value.trim(), password: $("password").value });
+        if (!response.ok) throw new Error(loginErrorMessage("login", response.status, await response.text()));
+        ({ token } = await response.json());
+      }
+      if (!token) throw new Error("登录响应缺少 token");
+      log("登录成功");
       session?.close();
       session = new Viewer(gateway, token, pairing);
       await session.connect();

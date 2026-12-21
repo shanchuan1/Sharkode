@@ -6,7 +6,7 @@
 
 第一版只做：
 
-- 登录 + 配对链接认领（复用 Cloud `POST /v1/login`、`POST /v1/enroll/claim`）
+- 登录 + 配对链接认领：默认邮箱验证码登录（Cloud `POST /v1/email/code` 发 6 位码 → `POST /v1/email/finish` 换 token，`purpose=login`；桌面端用邮箱验证码/Apple 创建的 OTP 账号没有密码，只能走这个），也可切换账号密码登录（`POST /v1/login`）；配对认领复用 `POST /v1/enroll/claim`。发验证码需要先粘贴配对链接（网关地址从链接推导）
 - 窗口列表与切换、WebRTC 接收 H.264 视频流并用 `<video>` 渲染
 - 点击、滚轮（`sharkode-input-1` DataChannel）、文字输入（密封的 cloud control 调用，与原生端回退路径一致）
 - 直连租约续期（`peerLease`，每 5 秒）

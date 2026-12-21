@@ -12,9 +12,25 @@
   <h1>网页版接管</h1>
   <p class="hint">免安装临时查看并操作已配对电脑上的 Codex / Cursor 窗口。画面经 WebRTC 直连传输，信令复用现有 Cloud 账号与配对。</p>
   <label>网关地址（留空走本站代理）<input id="gateway" type="url" placeholder="留空即可，按配对链接自动代理" autocomplete="url"></label>
-  <label>账号<input id="username" type="text" autocomplete="username"></label>
-  <label>密码<input id="password" type="password" autocomplete="current-password"></label>
   <label>配对链接<textarea id="pairing" rows="3" placeholder="粘贴电脑端的 sharkode:// 配对链接"></textarea></label>
+  <div class="login-tabs" role="tablist" aria-label="登录方式">
+    <button id="tab-email" type="button" role="tab" aria-selected="true">邮箱验证码登录</button>
+    <button id="tab-password" type="button" role="tab" aria-selected="false">账号密码登录</button>
+  </div>
+  <div id="login-email">
+    <label>邮箱<input id="email" type="email" placeholder="桌面端 App 里用的邮箱" autocomplete="email"></label>
+    <label>验证码
+      <span class="code-row">
+        <input id="email-code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="6 位验证码">
+        <button id="send-code" type="button">发送验证码</button>
+      </span>
+    </label>
+    <p class="hint">在桌面端用邮箱验证码或 Apple 创建的账号没有密码，用这个方式登录；验证码 10 分钟内有效。</p>
+  </div>
+  <div id="login-password" hidden>
+    <label>账号<input id="username" type="text" autocomplete="username"></label>
+    <label>密码<input id="password" type="password" autocomplete="current-password"></label>
+  </div>
   <button id="connect" type="button">连接</button>
   <p id="status" role="status">未连接</p>
 </section>

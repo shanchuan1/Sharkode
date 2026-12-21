@@ -16,3 +16,9 @@ button:disabled{opacity:.5;cursor:default}
 #stage-hint{position:absolute;inset:0;display:grid;place-items:center;color:var(--muted);margin:0;pointer-events:none}
 #text-form{display:flex;gap:10px;margin-top:14px}#text-form input{margin:0}#text-form button{margin:0;white-space:nowrap}
 details{color:var(--muted);font-size:13px}details ol{padding-left:20px}
+.login-tabs{display:flex;gap:8px;margin-top:18px}
+.login-tabs button{margin:0;padding:8px 14px;background:#212b38;color:var(--muted)}
+.login-tabs button[aria-selected="true"]{background:var(--accent);color:#fff}
+.code-row{display:flex;gap:10px;align-items:stretch}
+.code-row input{flex:1}
+.code-row button{margin-top:6px;white-space:nowrap;background:#212b38}
